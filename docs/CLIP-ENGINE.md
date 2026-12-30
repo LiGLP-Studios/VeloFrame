@@ -96,3 +96,12 @@ Verified: H.264 clips with the Windows decoder (all frames, correct duration, mi
 - A buffer started while the display is off records nothing until the display comes back.
 - Windows 10 only plays HEVC with the "HEVC Video Extensions" from the Microsoft Store; browsers (Chrome, Edge, Electron) play HEVC with hardware support. For maximum compatibility use `codec: "h264"`.
 - The NVIDIA encoder does not accept B-frames, neither for HEVC nor H.264 (they are then missing from `applied`).
+
+## Recordings (`record-start` / `record-stop`)
+
+A recording encodes nothing itself. `Win/src/recording.rs` pulls the new packets out of the clip buffer every 0.5 s (video and audio) and appends them to a growing MP4 (`core/src/growing.rs`), so clips and screenshots keep working and the capture thread notices nothing.
+
+- It starts at the last keyframe before the press (up to 2 s earlier).
+- The index is written at the end of the file. Checkpoints (after 5 s, then every 30 s or 10 % of the length) append a complete index and turn the previous one into a `free` box, so the file is playable up to the last checkpoint after a crash. `record-recover` gives such files their final name.
+- While recording the file is called `….mp4.part`.
+- `buffer-stop`, a new `buffer-start` and closing stdin finish the recording first. A write error (disk full) ends it at the last checkpoint.

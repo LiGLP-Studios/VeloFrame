@@ -30,7 +30,7 @@ mod platform;
 pub mod upload;
 
 pub use veloframe_core::audio::{self, AudioDevice, AudioRequest, AudioSetRequest, AudioStatus, Microphone, SourceControl, SystemAudio, TrackKind, TrackLayout};
-pub use veloframe_core::clip::{ClipStart, CursorSetRequest, Quality, Resolution, Storage};
+pub use veloframe_core::clip::{ClipStart, CursorSetRequest, Quality, RecordRequest, RecordingResult, RecordingStatus, Resolution, Storage};
 pub use veloframe_core::{
     Area, BufferRequest, BufferStatus, ClipMode, ClipResult, Error, ImageFormat, Rect, Result, SaveClipRequest, ScreenshotRequest,
     ScreenshotResult, VideoCodec,
@@ -100,6 +100,24 @@ impl Engine {
     /// Speichert den Puffer (oder die letzten `seconds`) als MP4. Die Aufnahme läuft dabei weiter.
     pub fn save_clip(&self, request: &SaveClipRequest) -> Result<ClipResult> {
         self.platform.save_clip(request)
+    }
+
+    /// Nimmt ab jetzt in eine Datei auf, bis [`Engine::stop_recording`]. Der Clip-Puffer muss laufen und
+    /// läuft weiter: Clips und Screenshots gehen währenddessen. Endet der Puffer (oder wird er neu
+    /// gestartet), wird die Aufnahme vorher abgeschlossen.
+    pub fn start_recording(&self, request: &RecordRequest) -> Result<RecordingStatus> {
+        self.platform.start_recording(request)
+    }
+
+    /// Beendet die Aufnahme; die Datei ist danach fertig.
+    pub fn stop_recording(&self) -> Result<RecordingResult> {
+        self.platform.stop_recording()
+    }
+
+    /// Rettet Aufnahmen, die ein Absturz unterbrochen hat (`….mp4.part` im Ordner). Gibt die fertigen
+    /// Dateien zurück.
+    pub fn recover_recordings(&self, request: &RecordRequest) -> Vec<String> {
+        self.platform.recover_recordings(request)
     }
 
     /// Ton- Ein- und Ausgabegeräte mit ID, Name, Standard und Bluetooth.

@@ -18,6 +18,7 @@
 use crate::audio::{AudioRecorder, Clock, qpc_now, qpc_to_ticks};
 use crate::duplication::FrameTap;
 use crate::encode::{HardwareEncoder, hardware_available};
+use crate::recording::Recording;
 use crate::smartstart;
 use crate::video::{Converter, Gpu, ScreenGrabber, adapter_by_luid, find_output};
 use std::collections::VecDeque;
@@ -27,7 +28,7 @@ use std::sync::{Arc, Mutex, mpsc};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 use veloframe_core::audio::{AudioSetRequest, AudioStatus, aac_lc_config, clip_range};
-use veloframe_core::clip::{self, BufferRequest, BufferStatus, ClipResult, ClipStart, CursorSetRequest, EncoderPlan, SaveClipRequest, Storage, VideoCodec};
+use veloframe_core::clip::{self, BufferRequest, BufferStatus, ClipResult, ClipStart, CursorSetRequest, EncoderPlan, RecordRequest, RecordingResult, RecordingStatus, SaveClipRequest, Storage, VideoCodec};
 use veloframe_core::mp4::{AudioTrack, Packet, PacketInfo, TICKS_PER_SECOND, VideoTrack, write_mp4};
 use veloframe_core::replay::{FileStore, RamStore, ReplayBuffer, Store};
 use veloframe_core::screenshot::create_unique_file;
@@ -67,8 +68,8 @@ impl FrameTap for RecorderTap {
     }
 }
 
-struct Shared {
-    buffer: Option<ReplayBuffer>,
+pub(crate) struct Shared {
+    pub(crate) buffer: Option<ReplayBuffer>,
     status: BufferStatus,
     /// Wann `status.error` zuletzt gesetzt wurde.
     error_at: Option<Instant>,
@@ -124,6 +125,8 @@ pub struct Recorder {
     audio: Option<AudioRecorder>,
     /// Warum der Ton nicht läuft, obwohl er geplant war (das Video läuft trotzdem).
     audio_error: Option<String>,
+    /// Laufende Aufnahme (`record-start`).
+    recording: Mutex<Option<Recording>>,
 }
 
 /// Alles, was der Aufnahme-Thread besitzt (D3D und Media Foundation bleiben auf diesem Thread).
@@ -597,7 +600,7 @@ impl Recorder {
             }
             None => (None, None),
         };
-        Ok(Self { stop, shared, thread: Some(thread), plan, screen, luid, frames: frames_tx, smart_start: Arc::new(Mutex::new(None)), cursor, audio, audio_error })
+        Ok(Self { stop, shared, thread: Some(thread), plan, screen, luid, frames: frames_tx, smart_start: Arc::new(Mutex::new(None)), cursor, audio, audio_error, recording: Mutex::new(None) })
     }
 
     /// Mauszeiger im Video ein- oder ausschalten, während der Puffer läuft (ab dem nächsten Bild).
@@ -629,6 +632,7 @@ impl Recorder {
             (None, Some(error)) => Some(AudioStatus { error: Some(error.clone()), ..Default::default() }),
             (None, None) => None,
         };
+        status.recording = self.recording.lock().unwrap().as_ref().map(Recording::status);
         status
     }
 
@@ -844,11 +848,33 @@ impl Recorder {
         })
     }
 
+    /// Beginnt eine Aufnahme, die bis [`Recorder::stop_recording`] läuft. Der Puffer läuft normal weiter.
+    pub fn start_recording(&self, request: &RecordRequest, desktop: &impl Desktop) -> Result<RecordingStatus> {
+        let mut recording = self.recording.lock().unwrap();
+        if recording.is_some() {
+            return Err(Error::InvalidRequest("Es läuft schon eine Aufnahme.".into()));
+        }
+        let audio = self.audio.as_ref().map(|a| (a.reader(), a.plan.clone()));
+        let started = Recording::start(request, &self.plan, &self.shared, audio, desktop)?;
+        let status = started.status();
+        *recording = Some(started);
+        Ok(status)
+    }
+
+    pub fn stop_recording(&self) -> Result<RecordingResult> {
+        let recording = self.recording.lock().unwrap().take();
+        recording.ok_or_else(|| Error::InvalidRequest("Es läuft keine Aufnahme.".into()))?.finish()
+    }
+
     pub fn stop(mut self) {
         self.shutdown();
     }
 
     fn shutdown(&mut self) {
+        // Eine laufende Aufnahme zuerst abschließen: Sie braucht Puffer und Ton noch.
+        if let Some(recording) = self.recording.lock().unwrap().take() {
+            let _ = recording.finish();
+        }
         self.stop.store(true, Ordering::Relaxed);
         // Wird gerade noch ein Clip-Anfang kodiert, räumt dessen Thread selbst auf (er sieht `stop`).
         if let Ok(mut smart) = self.smart_start.try_lock() {

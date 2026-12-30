@@ -33,7 +33,7 @@ use veloframe_core::audio::{
     SourceStatus, SystemAudio, TrackKind, position_of, ticks_of, to_i16,
 };
 use veloframe_core::mp4::PacketInfo;
-use veloframe_core::replay::{AudioBuffer, Packets};
+use veloframe_core::replay::{AudioBuffer, Packets, Since};
 use veloframe_core::{Error, Result};
 use windows::Win32::Media::Audio::{IMMDevice, IMMDeviceEnumerator, eCapture, eConsole};
 use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx, CoUninitialize};
@@ -241,6 +241,20 @@ struct Track {
     pending: Vec<(Vec<u8>, PacketInfo)>,
 }
 
+/// Liest neue Tonpakete, ohne die Aufnahme zu besitzen.
+pub struct AudioReader(Arc<Mutex<Shared>>);
+
+impl AudioReader {
+    /// Je Spur alles ab der laufenden Nummer in `next`.
+    pub fn since(&self, next: &[u64]) -> std::io::Result<Vec<Since>> {
+        self.0.lock().unwrap().buffers.iter().zip(next).map(|(buffer, &seq)| buffer.since(seq)).collect()
+    }
+
+    pub fn end_time(&self) -> Option<i64> {
+        self.0.lock().unwrap().buffers.first().and_then(AudioBuffer::end_time)
+    }
+}
+
 pub struct AudioRecorder {
     stop: Arc<AtomicBool>,
     wake: Arc<Event>,
@@ -315,6 +329,11 @@ impl AudioRecorder {
     /// Alle Tonpakete je Spur (eine Kopie, wenige Millisekunden unter der Sperre).
     pub fn snapshot(&self) -> std::io::Result<Vec<Packets>> {
         self.shared.lock().unwrap().buffers.iter().map(AudioBuffer::snapshot).collect()
+    }
+
+    /// Zugang zu den Tonpuffern für eine laufende Aufnahme (`recording`).
+    pub fn reader(&self) -> AudioReader {
+        AudioReader(self.shared.clone())
     }
 
     fn shutdown(&mut self) {

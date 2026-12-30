@@ -1,5 +1,6 @@
 //! Befehle des Leitungsprotokolls: `ping`, `version`, `system-check`, `warm-up`, `screenshot`, `copy`,
-//! `buffer-start`, `buffer-status`, `save-clip`, `buffer-stop`, `audio-devices`, `audio-set`, `cursor-set`.
+//! `buffer-start`, `buffer-status`, `save-clip`, `buffer-stop`, `audio-devices`, `audio-set`, `cursor-set`,
+//! `record-start`, `record-stop`, `record-recover`.
 //!
 //! Nutzt das Programm `veloframe`; Programme, die die Engine als Bibliothek einbetten und trotzdem
 //! JSON sprechen wollen, können [`dispatch`] direkt aufrufen.
@@ -36,6 +37,9 @@ pub fn dispatch(engine: &mut Engine, request: &Request) -> Value {
         "buffer-start" => args(request, "buffer-start").and_then(|a| engine.start_buffer(&a)).map(to_json),
         "buffer-status" => Ok(to_json(engine.buffer_status())),
         "save-clip" => args(request, "save-clip").and_then(|a| engine.save_clip(&a)).map(to_json),
+        "record-start" => args(request, "record-start").and_then(|a| engine.start_recording(&a)).map(to_json),
+        "record-stop" => engine.stop_recording().map(to_json),
+        "record-recover" => args(request, "record-recover").map(|a| json!({ "paths": engine.recover_recordings(&a) })),
         "audio-devices" => engine.audio_devices().map(to_json),
         "audio-set" => args(request, "audio-set").and_then(|a| engine.set_audio(&a)).map(to_json),
         "cursor-set" => args::<veloframe_core::clip::CursorSetRequest>(request, "cursor-set").and_then(|a| engine.set_cursor(a.visible)).map(to_json),

@@ -25,6 +25,7 @@ pub mod desktop;
 pub mod duplication;
 pub mod encode;
 pub mod record;
+pub mod recording;
 pub mod smartstart;
 pub mod synctest;
 pub mod system;

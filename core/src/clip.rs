@@ -274,6 +274,45 @@ pub struct BufferStatus {
     pub cursor_error: Option<String>,
     /// Ton-Aufnahme: Quellen, Pegel, Aussetzer, Drift, Warnungen.
     pub audio: Option<AudioStatus>,
+    /// Laufende Aufnahme (`record-start` bis `record-stop`); ohne Aufnahme `None`.
+    pub recording: Option<RecordingStatus>,
+}
+
+/// Anfrage für `record-start` und `record-recover`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RecordRequest {
+    /// Zielordner, vollständiger Pfad.
+    pub folder: std::path::PathBuf,
+}
+
+/// Zustand einer laufenden Aufnahme.
+#[derive(Clone, Debug, Default, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RecordingStatus {
+    /// Die Datei, solange aufgenommen wird (`….mp4.part`).
+    pub path: String,
+    pub seconds: f64,
+    pub bytes: u64,
+    /// Warum nichts mehr geschrieben wird (z. B. Datenträger voll). `record-stop` liefert dann alles bis dahin.
+    pub error: Option<String>,
+}
+
+/// Eine fertige Aufnahme.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RecordingResult {
+    pub path: String,
+    pub bytes: u64,
+    pub duration_seconds: f64,
+    pub frames: u64,
+    pub codec: VideoCodec,
+    pub width: u32,
+    pub height: u32,
+    pub audio_tracks: Vec<TrackKind>,
+    pub audio_seconds: f64,
+    /// Gesetzt, wenn die Aufnahme vorzeitig endete.
+    pub error: Option<String>,
 }
 
 /// Anfrage, den Mauszeiger im laufenden Puffer ein- oder auszuschalten.

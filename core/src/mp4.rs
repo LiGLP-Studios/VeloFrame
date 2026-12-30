@@ -128,7 +128,7 @@ impl ParameterSets {
 
 /// Wandelt ein Annex-B-Paket in MP4-Form (4 Byte Länge vor jeder NAL-Einheit) und hängt es an
 /// `out`. Parametersätze und Zugriffstrenner fallen weg. Gibt die Größe zurück.
-fn convert_packet(codec: VideoCodec, data: &[u8], out: Option<&mut Vec<u8>>) -> usize {
+pub(crate) fn convert_packet(codec: VideoCodec, data: &[u8], out: Option<&mut Vec<u8>>) -> usize {
     let mut size = 0;
     let mut out = out;
     for nal in nal_units(data) {
@@ -322,19 +322,18 @@ pub struct Mp4Info {
 
 /// Ein Sample der Videospur (Zeiten in MEDIA_TIMESCALE).
 struct Sample {
-    size: u32,
     dts: i64,
     pts: i64,
     key: bool,
 }
 
 /// Was von einer Spur in der Datei landet: Größen, Zeiten der Blöcke, Bearbeitungsliste.
-struct TrackLayout {
+pub(crate) struct TrackLayout {
     /// Pro Sample: Größe und Zeit (100 ns, absolut) für die Einteilung in Blöcke.
-    sizes: Vec<u32>,
-    times: Vec<i64>,
+    pub(crate) sizes: Vec<u32>,
+    pub(crate) times: Vec<i64>,
     /// Blöcke als (erstes Sample, Anzahl); `offsets` wird nach dem Kopf bekannt.
-    chunks: Vec<(usize, usize)>,
+    pub(crate) chunks: Vec<(usize, usize)>,
 }
 
 /// Teilt die Samples einer Spur in Blöcke von 0,5 s (gemessen ab `base`). An `split` beginnt in
@@ -356,7 +355,7 @@ fn chunk(times: &[i64], base: i64, split: Option<usize>) -> Vec<(usize, usize)> 
 }
 
 /// Eine Tonspur, wie sie im Clip landet.
-struct AudioPlacement {
+pub(crate) struct AudioPlacement {
     /// Leere Bearbeitung vorne (Ton beginnt nach dem Bild), in MOVIE_TIMESCALE.
     empty: u64,
     /// Ab diesem Sample der Spur wird gespielt (Verzögerung des Encoders + Vorlauf vor dem Bild).
@@ -370,7 +369,7 @@ struct AudioPlacement {
 
 /// Wo eine Tonspur zum Bild liegt. `video_start`: Zeit (100 ns) des ersten sichtbaren Bildes,
 /// `video_length`: wie lange das Video zu sehen ist (100 ns).
-fn place_audio(track: &AudioTrack, sizes: &[u32], video_start: i64, video_length: i64) -> Option<AudioPlacement> {
+pub(crate) fn place_audio(track: &AudioTrack, sizes: &[u32], video_start: i64, video_length: i64) -> Option<AudioPlacement> {
     let first = track.infos.first()?;
     let rate = track.sample_rate as i64;
     let samples = |ticks: i64| (ticks as i128 * rate as i128 + TICKS_PER_SECOND as i128 / 2).div_euclid(TICKS_PER_SECOND as i128) as i64;
@@ -504,6 +503,275 @@ fn dinf(b: &mut Boxes) {
     b.end(dinf);
 }
 
+/// Zeiten der Videospur, wie sie in der Datei stehen.
+pub(crate) struct Timing {
+    samples: Vec<Sample>,
+    durations: Vec<u32>,
+    media_duration: u64,
+    /// Sichtdauer in MOVIE_TIMESCALE.
+    movie_duration: u64,
+    skip: i64,
+    /// Erstes sichtbares Bild und Sichtdauer auf der gemeinsamen Uhr (100 ns).
+    pub(crate) video_start: i64,
+    pub(crate) video_length: i64,
+    pub(crate) seconds: f64,
+}
+
+impl Timing {
+    /// `infos` darf nicht leer sein.
+    pub(crate) fn new(infos: &[PacketInfo], skip: i64) -> Self {
+        let base = infos[0].dts;
+        let mut samples: Vec<Sample> = infos.iter().map(|i| Sample { dts: to_media(i.dts - base), pts: to_media(i.pts - base), key: i.key }).collect();
+        let last_duration = to_media(infos.last().unwrap().duration).max(1);
+        let durations: Vec<u32> = (0..samples.len())
+            .map(|i| samples.get(i + 1).map_or(last_duration, |next| (next.dts - samples[i].dts).max(1)) as u32)
+            .collect();
+        let media_duration: u64 = durations.iter().map(|&d| d as u64).sum();
+        // Mit B-Frames liegt das erste angezeigte Bild nach dem ersten dekodierten. Statt es per
+        // `media_time` anzusteuern (falsches Vorzeichen in Media Foundation), rücken alle Anzeigezeiten
+        // um diesen Versatz nach vorn: Das erste angezeigte Bild liegt dann genau bei 0.
+        let first_pts = samples.iter().map(|s| s.pts).min().unwrap_or(0).max(0);
+        for s in &mut samples {
+            s.pts -= first_pts;
+        }
+        // Sichtdauer: bis zum Ende des zuletzt angezeigten Bildes (mit B-Frames ist das nicht das zuletzt
+        // dekodierte).
+        let shown = samples.iter().zip(infos).map(|(s, i)| s.pts + to_media(i.duration).max(1)).max().unwrap_or(1).max(1) as u64;
+        // Ohne Decoder (kein Player mit Media Foundation): Wiedergabe per Bearbeitungsliste später beginnen.
+        let skip = to_media(skip.max(0)).min(shown as i64 - 1).max(0);
+        let shown = shown - skip as u64;
+        Self {
+            samples,
+            durations,
+            media_duration,
+            movie_duration: shown * MOVIE_TIMESCALE as u64 / MEDIA_TIMESCALE as u64,
+            skip,
+            video_start: base + (first_pts + skip) * TICKS_PER_SECOND / MEDIA_TIMESCALE as i64,
+            video_length: shown as i64 * TICKS_PER_SECOND / MEDIA_TIMESCALE as i64,
+            seconds: shown as f64 / MEDIA_TIMESCALE as f64,
+        }
+    }
+}
+
+/// Wie viele Sekunden einer Tonspur zu hören sind.
+pub(crate) fn audio_seconds(place: &AudioPlacement) -> f64 {
+    place.segment as f64 / MOVIE_TIMESCALE as f64
+}
+
+pub(crate) fn ftyp(codec: VideoCodec) -> Vec<u8> {
+    let mut b = Boxes::new();
+    let ftyp = b.start(b"ftyp");
+    b.bytes(b"isom");
+    b.u32(0x200);
+    b.bytes(b"isom");
+    b.bytes(b"iso2");
+    b.bytes(if codec == VideoCodec::H264 { b"avc1" } else { b"hvc1" });
+    b.bytes(b"mp41");
+    b.end(ftyp);
+    b.buf
+}
+
+/// Das Inhaltsverzeichnis. `layouts[0]` ist das Video, danach die Tonspuren in der Reihenfolge von
+/// `placed` (Nummer in `audio`, Lage); `offsets`: Dateiposition jedes Blocks.
+pub(crate) fn moov(video: &VideoTrack, audio: &[AudioTrack], timing: &Timing, layouts: &[TrackLayout], placed: &[(usize, AudioPlacement)], offsets: &[Vec<u64>]) -> Vec<u8> {
+    let (codec, sets) = (video.codec, video.sets);
+    let lead = video.lead.filter(|&(_, n)| n > 0 && n < video.infos.len());
+    let Timing { samples, durations, media_duration, movie_duration, skip, .. } = timing;
+    let (media_duration, movie_duration, skip) = (*media_duration, *movie_duration, *skip);
+    let track_count = 1 + placed.len() as u32;
+    let total_duration = placed.iter().map(|(_, p)| p.empty + p.segment).chain([movie_duration]).max().unwrap_or(movie_duration);
+    let mut b = Boxes::new();
+    let moov = b.start(b"moov");
+    let mvhd = b.full(b"mvhd", 1, 0);
+    b.u64(0);
+    b.u64(0);
+    b.u32(MOVIE_TIMESCALE);
+    b.u64(total_duration);
+    b.u32(0x0001_0000); // Rate 1.0
+    b.u16(0x0100); // Lautstärke 1.0
+    b.bytes(&[0; 10]);
+    b.matrix();
+    b.bytes(&[0; 24]);
+    b.u32(track_count + 1); // nächste Spur-ID
+    b.end(mvhd);
+
+    let trak = b.start(b"trak");
+    tkhd(&mut b, 1, true, movie_duration, 0, 0, video.width, video.height);
+    // Bearbeitungsliste: eine Bearbeitung ab 0 (die Anzeigezeiten sind schon verschoben), mit
+    // `skip` ab dort.
+    let edts = b.start(b"edts");
+    let elst = b.full(b"elst", 1, 0);
+    b.u32(1);
+    b.u64(movie_duration);
+    b.u64(skip as u64);
+    b.u16(1);
+    b.u16(0);
+    b.end(elst);
+    b.end(edts);
+
+    let mdia = b.start(b"mdia");
+    mdhd_hdlr(&mut b, MEDIA_TIMESCALE, media_duration, b"vide", "VeloFrame Video");
+    let minf = b.start(b"minf");
+    let vmhd = b.full(b"vmhd", 0, 1);
+    b.bytes(&[0; 8]);
+    b.end(vmhd);
+    dinf(&mut b);
+
+    let stbl = b.start(b"stbl");
+    let stsd = b.full(b"stsd", 0, 0);
+    let descriptions: Vec<&ParameterSets> = match lead {
+        Some((lead_sets, _)) => vec![lead_sets, sets],
+        None => vec![sets],
+    };
+    b.u32(descriptions.len() as u32);
+    for sets in descriptions {
+        let entry = b.start(if codec == VideoCodec::H264 { b"avc1" } else { b"hvc1" });
+        b.bytes(&[0; 6]);
+        b.u16(1); // data_reference_index
+        b.bytes(&[0; 16]);
+        b.u16(video.width as u16);
+        b.u16(video.height as u16);
+        b.u32(0x0048_0000);
+        b.u32(0x0048_0000);
+        b.u32(0);
+        b.u16(1);
+        let mut name = [0u8; 32];
+        let label = b"VeloFrame";
+        name[0] = label.len() as u8;
+        name[1..1 + label.len()].copy_from_slice(label);
+        b.bytes(&name);
+        b.u16(0x0018);
+        b.u16(0xFFFF);
+        match codec {
+            VideoCodec::H264 => avcc(&mut b, sets),
+            VideoCodec::Hevc => hvcc(&mut b, sets),
+        }
+        // Farbangaben: BT.709, eingeschränkter Wertebereich (wie der Encoder es schreibt).
+        let colr = b.start(b"colr");
+        b.bytes(b"nclx");
+        b.u16(1);
+        b.u16(1);
+        b.u16(1);
+        b.u8(0);
+        b.end(colr);
+        b.end(entry);
+    }
+    b.end(stsd);
+
+    let stts = b.full(b"stts", 0, 0);
+    let mut runs: Vec<(u32, u32)> = Vec::new();
+    for &d in durations {
+        match runs.last_mut() {
+            Some((count, delta)) if *delta == d => *count += 1,
+            _ => runs.push((1, d)),
+        }
+    }
+    b.u32(runs.len() as u32);
+    for (count, delta) in runs {
+        b.u32(count);
+        b.u32(delta);
+    }
+    b.end(stts);
+
+    if samples.iter().any(|s| s.pts != s.dts) {
+        let offsets: Vec<i64> = samples.iter().map(|s| s.pts - s.dts).collect();
+        let signed = offsets.iter().any(|&o| o < 0);
+        let ctts = b.full(b"ctts", signed as u8, 0);
+        let mut runs: Vec<(u32, i64)> = Vec::new();
+        for &o in &offsets {
+            match runs.last_mut() {
+                Some((count, offset)) if *offset == o => *count += 1,
+                _ => runs.push((1, o)),
+            }
+        }
+        b.u32(runs.len() as u32);
+        for (count, offset) in runs {
+            b.u32(count);
+            b.u32(offset as i32 as u32);
+        }
+        b.end(ctts);
+    }
+
+    let stss = b.full(b"stss", 0, 0);
+    let keys: Vec<u32> = samples.iter().enumerate().filter(|(_, s)| s.key).map(|(i, _)| i as u32 + 1).collect();
+    b.u32(keys.len() as u32);
+    for k in keys {
+        b.u32(k);
+    }
+    b.end(stss);
+    let lead_samples = lead.map_or(0, |(_, n)| n);
+    chunk_tables(&mut b, &layouts[0].chunks, &offsets[0], |first| if first < lead_samples { 1 } else { lead.map_or(1, |_| 2) });
+    stsz(&mut b, &layouts[0].sizes);
+    b.end(stbl);
+    b.end(minf);
+    b.end(mdia);
+    b.end(trak);
+
+    // Tonspuren in umgekehrter Reihenfolge: Media Foundation (Windows-Player) zählt die Spuren von
+    // hinten und spielt die erste, die es findet (gemessen; das Flag „aktiv“ beachtet es nicht).
+    // So landet es bei der ersten Spur (Mix bzw. System), wie Chromium, das dem Flag folgt.
+    for (n, (t, place)) in placed.iter().enumerate().rev() {
+        let track = &audio[*t];
+        let layout = &layouts[n + 1];
+        let trak = b.start(b"trak");
+        // Alle Tonspuren sind Alternativen (Gruppe 1): Player spielen nur die erste, Schnitt-
+        // programme sehen alle.
+        tkhd(&mut b, n as u32 + 2, n == 0, place.empty + place.segment, 1, 0x0100, 0, 0);
+        let edts = b.start(b"edts");
+        let elst = b.full(b"elst", 1, 0);
+        b.u32(if place.empty > 0 { 2 } else { 1 });
+        if place.empty > 0 {
+            b.u64(place.empty);
+            b.u64(u64::MAX); // leer: −1
+            b.u16(1);
+            b.u16(0);
+        }
+        b.u64(place.segment);
+        b.u64(place.media_time as u64);
+        b.u16(1);
+        b.u16(0);
+        b.end(elst);
+        b.end(edts);
+
+        let mdia = b.start(b"mdia");
+        mdhd_hdlr(&mut b, track.sample_rate, place.media_duration, b"soun", track.name);
+        let minf = b.start(b"minf");
+        let smhd = b.full(b"smhd", 0, 0);
+        b.u16(0); // Balance
+        b.u16(0);
+        b.end(smhd);
+        dinf(&mut b);
+        let stbl = b.start(b"stbl");
+        let stsd = b.full(b"stsd", 0, 0);
+        b.u32(1);
+        let entry = b.start(b"mp4a");
+        b.bytes(&[0; 6]);
+        b.u16(1); // data_reference_index
+        b.bytes(&[0; 8]);
+        b.u16(track.channels);
+        b.u16(16);
+        b.u16(0);
+        b.u16(0);
+        b.u32(track.sample_rate << 16);
+        esds(&mut b, track, place);
+        b.end(entry);
+        b.end(stsd);
+        let stts = b.full(b"stts", 0, 0);
+        b.u32(1);
+        b.u32(layout.sizes.len() as u32);
+        b.u32(FRAME_SAMPLES);
+        b.end(stts);
+        chunk_tables(&mut b, &layout.chunks, &offsets[n + 1], |_| 1);
+        stsz(&mut b, &layout.sizes);
+        b.end(stbl);
+        b.end(minf);
+        b.end(mdia);
+        b.end(trak);
+    }
+    b.end(moov);
+    b.buf
+}
+
 /// Schreibt eine MP4-Datei mit einer Videospur und beliebig vielen AAC-Tonspuren. `packet` legt das
 /// angefragte Paket (Video als Annex-B) in den Puffer; es wird zweimal pro Paket aufgerufen (Größen,
 /// dann Daten). Die Spuren liegen in Blöcken von 0,5 s abwechselnd in der Datei, damit Browser
@@ -523,37 +791,15 @@ pub fn write_mp4(
     }
 
     // Durchgang 1: Größen und Zeiten.
-    let base = infos[0].dts;
-    let mut samples = Vec::with_capacity(infos.len());
+    let mut video_sizes = Vec::with_capacity(infos.len());
     let mut buf = Vec::new();
-    for (i, info) in infos.iter().enumerate() {
+    for i in 0..infos.len() {
         buf.clear();
         packet(Packet::Video(i), &mut buf)?;
-        let size = convert_packet(codec, &buf, None);
-        samples.push(Sample { size: size as u32, dts: to_media(info.dts - base), pts: to_media(info.pts - base), key: info.key });
+        video_sizes.push(convert_packet(codec, &buf, None) as u32);
     }
-    let last_duration = to_media(infos.last().unwrap().duration).max(1);
-    let durations: Vec<u32> = (0..samples.len())
-        .map(|i| samples.get(i + 1).map_or(last_duration, |next| (next.dts - samples[i].dts).max(1)) as u32)
-        .collect();
-    let media_duration: u64 = durations.iter().map(|&d| d as u64).sum();
-    // Mit B-Frames liegt das erste angezeigte Bild nach dem ersten dekodierten. Statt es per
-    // `media_time` anzusteuern (falsches Vorzeichen in Media Foundation), rücken alle Anzeigezeiten
-    // um diesen Versatz nach vorn: Das erste angezeigte Bild liegt dann genau bei 0.
-    let first_pts = samples.iter().map(|s| s.pts).min().unwrap_or(0).max(0);
-    for s in &mut samples {
-        s.pts -= first_pts;
-    }
-    // Sichtdauer: bis zum Ende des zuletzt angezeigten Bildes (mit B-Frames ist das nicht das zuletzt
-    // dekodierte).
-    let shown = samples.iter().zip(infos).map(|(s, i)| s.pts + to_media(i.duration).max(1)).max().unwrap_or(1).max(1) as u64;
-    // Ohne Decoder (kein Player mit Media Foundation): Wiedergabe per Bearbeitungsliste später beginnen.
-    let skip = to_media(video.skip.max(0)).min(shown as i64 - 1).max(0);
-    let shown = shown - skip as u64;
-    let movie_duration = shown * MOVIE_TIMESCALE as u64 / MEDIA_TIMESCALE as u64;
-    // Erstes sichtbares Bild und Sichtdauer auf der gemeinsamen Uhr (100 ns).
-    let video_start = base + (first_pts + skip) * TICKS_PER_SECOND / MEDIA_TIMESCALE as i64;
-    let video_length = shown as i64 * TICKS_PER_SECOND / MEDIA_TIMESCALE as i64;
+    let base = infos[0].dts;
+    let timing = Timing::new(infos, video.skip);
     let lead = video.lead.filter(|&(_, n)| n > 0 && n < infos.len());
     if let Some((lead_sets, _)) = lead {
         if !lead_sets.is_complete(codec) {
@@ -561,7 +807,7 @@ pub fn write_mp4(
         }
     }
 
-    let mut layouts = vec![TrackLayout { sizes: samples.iter().map(|s| s.size).collect(), times: infos.iter().map(|i| i.dts).collect(), chunks: Vec::new() }];
+    let mut layouts = vec![TrackLayout { sizes: video_sizes, times: infos.iter().map(|i| i.dts).collect(), chunks: Vec::new() }];
     let mut placed: Vec<(usize, AudioPlacement)> = Vec::new();
     for (t, track) in audio.iter().enumerate() {
         let mut sizes = Vec::with_capacity(track.infos.len());
@@ -570,7 +816,7 @@ pub fn write_mp4(
             packet(Packet::Audio { track: t, index }, &mut buf)?;
             sizes.push(buf.len() as u32);
         }
-        if let Some(place) = place_audio(track, &sizes, video_start, video_length) {
+        if let Some(place) = place_audio(track, &sizes, timing.video_start, timing.video_length) {
             layouts.push(TrackLayout { sizes, times: track.infos.iter().map(|i| i.pts).collect(), chunks: Vec::new() });
             placed.push((t, place));
         }
@@ -597,211 +843,11 @@ pub fn write_mp4(
         }
         offsets
     };
-    let track_count = 1 + placed.len() as u32;
-    let total_duration = placed.iter().map(|(_, p)| p.empty + p.segment).chain([movie_duration]).max().unwrap_or(movie_duration);
-
     // Kopf zweimal bauen: erst mit Platzhaltern, um seine Größe und damit die Datenposition zu kennen.
     let header = |data_start: u64| -> Vec<u8> {
-        let offsets = chunk_offsets(data_start);
-        let mut b = Boxes::new();
-        let ftyp = b.start(b"ftyp");
-        b.bytes(b"isom");
-        b.u32(0x200);
-        b.bytes(b"isom");
-        b.bytes(b"iso2");
-        b.bytes(if codec == VideoCodec::H264 { b"avc1" } else { b"hvc1" });
-        b.bytes(b"mp41");
-        b.end(ftyp);
-
-        let moov = b.start(b"moov");
-        let mvhd = b.full(b"mvhd", 1, 0);
-        b.u64(0);
-        b.u64(0);
-        b.u32(MOVIE_TIMESCALE);
-        b.u64(total_duration);
-        b.u32(0x0001_0000); // Rate 1.0
-        b.u16(0x0100); // Lautstärke 1.0
-        b.bytes(&[0; 10]);
-        b.matrix();
-        b.bytes(&[0; 24]);
-        b.u32(track_count + 1); // nächste Spur-ID
-        b.end(mvhd);
-
-        let trak = b.start(b"trak");
-        tkhd(&mut b, 1, true, movie_duration, 0, 0, video.width, video.height);
-        // Bearbeitungsliste: eine Bearbeitung ab 0 (die Anzeigezeiten sind schon verschoben), mit
-        // `skip` ab dort.
-        let edts = b.start(b"edts");
-        let elst = b.full(b"elst", 1, 0);
-        b.u32(1);
-        b.u64(movie_duration);
-        b.u64(skip as u64);
-        b.u16(1);
-        b.u16(0);
-        b.end(elst);
-        b.end(edts);
-
-        let mdia = b.start(b"mdia");
-        mdhd_hdlr(&mut b, MEDIA_TIMESCALE, media_duration, b"vide", "VeloFrame Video");
-        let minf = b.start(b"minf");
-        let vmhd = b.full(b"vmhd", 0, 1);
-        b.bytes(&[0; 8]);
-        b.end(vmhd);
-        dinf(&mut b);
-
-        let stbl = b.start(b"stbl");
-        let stsd = b.full(b"stsd", 0, 0);
-        let descriptions: Vec<&ParameterSets> = match lead {
-            Some((lead_sets, _)) => vec![lead_sets, sets],
-            None => vec![sets],
-        };
-        b.u32(descriptions.len() as u32);
-        for sets in descriptions {
-            let entry = b.start(if codec == VideoCodec::H264 { b"avc1" } else { b"hvc1" });
-            b.bytes(&[0; 6]);
-            b.u16(1); // data_reference_index
-            b.bytes(&[0; 16]);
-            b.u16(video.width as u16);
-            b.u16(video.height as u16);
-            b.u32(0x0048_0000);
-            b.u32(0x0048_0000);
-            b.u32(0);
-            b.u16(1);
-            let mut name = [0u8; 32];
-            let label = b"VeloFrame";
-            name[0] = label.len() as u8;
-            name[1..1 + label.len()].copy_from_slice(label);
-            b.bytes(&name);
-            b.u16(0x0018);
-            b.u16(0xFFFF);
-            match codec {
-                VideoCodec::H264 => avcc(&mut b, sets),
-                VideoCodec::Hevc => hvcc(&mut b, sets),
-            }
-            // Farbangaben: BT.709, eingeschränkter Wertebereich (wie der Encoder es schreibt).
-            let colr = b.start(b"colr");
-            b.bytes(b"nclx");
-            b.u16(1);
-            b.u16(1);
-            b.u16(1);
-            b.u8(0);
-            b.end(colr);
-            b.end(entry);
-        }
-        b.end(stsd);
-
-        let stts = b.full(b"stts", 0, 0);
-        let mut runs: Vec<(u32, u32)> = Vec::new();
-        for &d in &durations {
-            match runs.last_mut() {
-                Some((count, delta)) if *delta == d => *count += 1,
-                _ => runs.push((1, d)),
-            }
-        }
-        b.u32(runs.len() as u32);
-        for (count, delta) in runs {
-            b.u32(count);
-            b.u32(delta);
-        }
-        b.end(stts);
-
-        if samples.iter().any(|s| s.pts != s.dts) {
-            let offsets: Vec<i64> = samples.iter().map(|s| s.pts - s.dts).collect();
-            let signed = offsets.iter().any(|&o| o < 0);
-            let ctts = b.full(b"ctts", signed as u8, 0);
-            let mut runs: Vec<(u32, i64)> = Vec::new();
-            for &o in &offsets {
-                match runs.last_mut() {
-                    Some((count, offset)) if *offset == o => *count += 1,
-                    _ => runs.push((1, o)),
-                }
-            }
-            b.u32(runs.len() as u32);
-            for (count, offset) in runs {
-                b.u32(count);
-                b.u32(offset as i32 as u32);
-            }
-            b.end(ctts);
-        }
-
-        let stss = b.full(b"stss", 0, 0);
-        let keys: Vec<u32> = samples.iter().enumerate().filter(|(_, s)| s.key).map(|(i, _)| i as u32 + 1).collect();
-        b.u32(keys.len() as u32);
-        for k in keys {
-            b.u32(k);
-        }
-        b.end(stss);
-        let lead_samples = lead.map_or(0, |(_, n)| n);
-        chunk_tables(&mut b, &layouts[0].chunks, &offsets[0], |first| if first < lead_samples { 1 } else { lead.map_or(1, |_| 2) });
-        stsz(&mut b, &layouts[0].sizes);
-        b.end(stbl);
-        b.end(minf);
-        b.end(mdia);
-        b.end(trak);
-
-        // Tonspuren in umgekehrter Reihenfolge: Media Foundation (Windows-Player) zählt die Spuren von
-        // hinten und spielt die erste, die es findet (gemessen; das Flag „aktiv“ beachtet es nicht).
-        // So landet es bei der ersten Spur (Mix bzw. System), wie Chromium, das dem Flag folgt.
-        for (n, (t, place)) in placed.iter().enumerate().rev() {
-            let track = &audio[*t];
-            let layout = &layouts[n + 1];
-            let trak = b.start(b"trak");
-            // Alle Tonspuren sind Alternativen (Gruppe 1): Player spielen nur die erste, Schnitt-
-            // programme sehen alle.
-            tkhd(&mut b, n as u32 + 2, n == 0, place.empty + place.segment, 1, 0x0100, 0, 0);
-            let edts = b.start(b"edts");
-            let elst = b.full(b"elst", 1, 0);
-            b.u32(if place.empty > 0 { 2 } else { 1 });
-            if place.empty > 0 {
-                b.u64(place.empty);
-                b.u64(u64::MAX); // leer: −1
-                b.u16(1);
-                b.u16(0);
-            }
-            b.u64(place.segment);
-            b.u64(place.media_time as u64);
-            b.u16(1);
-            b.u16(0);
-            b.end(elst);
-            b.end(edts);
-
-            let mdia = b.start(b"mdia");
-            mdhd_hdlr(&mut b, track.sample_rate, place.media_duration, b"soun", track.name);
-            let minf = b.start(b"minf");
-            let smhd = b.full(b"smhd", 0, 0);
-            b.u16(0); // Balance
-            b.u16(0);
-            b.end(smhd);
-            dinf(&mut b);
-            let stbl = b.start(b"stbl");
-            let stsd = b.full(b"stsd", 0, 0);
-            b.u32(1);
-            let entry = b.start(b"mp4a");
-            b.bytes(&[0; 6]);
-            b.u16(1); // data_reference_index
-            b.bytes(&[0; 8]);
-            b.u16(track.channels);
-            b.u16(16);
-            b.u16(0);
-            b.u16(0);
-            b.u32(track.sample_rate << 16);
-            esds(&mut b, track, place);
-            b.end(entry);
-            b.end(stsd);
-            let stts = b.full(b"stts", 0, 0);
-            b.u32(1);
-            b.u32(layout.sizes.len() as u32);
-            b.u32(FRAME_SAMPLES);
-            b.end(stts);
-            chunk_tables(&mut b, &layout.chunks, &offsets[n + 1], |_| 1);
-            stsz(&mut b, &layout.sizes);
-            b.end(stbl);
-            b.end(minf);
-            b.end(mdia);
-            b.end(trak);
-        }
-        b.end(moov);
-        b.buf
+        let mut head = ftyp(codec);
+        head.extend(moov(video, audio, &timing, &layouts, &placed, &chunk_offsets(data_start)));
+        head
     };
     let probe = header(0);
     let mdat_header = 16u64; // Größe 1 + 64-Bit-Größe: auch Clips über 4 GB gehen
@@ -839,10 +885,10 @@ pub fn write_mp4(
     }
     Ok(Mp4Info {
         bytes: data_start + mdat_payload,
-        frames: samples.len() as u64,
-        duration_seconds: shown as f64 / MEDIA_TIMESCALE as f64,
+        frames: infos.len() as u64,
+        duration_seconds: timing.seconds,
         audio_tracks: placed.len(),
-        audio_seconds: placed.first().map_or(0.0, |(_, p)| p.segment as f64 / MOVIE_TIMESCALE as f64),
+        audio_seconds: placed.first().map_or(0.0, |(_, p)| audio_seconds(p)),
     })
 }
 

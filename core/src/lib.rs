@@ -12,6 +12,7 @@ pub mod cursor;
 pub mod encode;
 pub mod error;
 pub mod frame;
+pub mod growing;
 pub mod ipc;
 pub mod mp4;
 pub mod pipeline;
@@ -19,7 +20,7 @@ pub mod replay;
 pub mod screenshot;
 
 pub use capture::{Captured, Desktop, ScreenSource};
-pub use clip::{BufferRequest, BufferStatus, ClipMode, ClipResult, SaveClipRequest, VideoCodec};
+pub use clip::{BufferRequest, BufferStatus, ClipMode, ClipResult, RecordRequest, RecordingResult, SaveClipRequest, VideoCodec};
 pub use error::{Error, Result};
 pub use frame::{Rect, RgbImage, Rotation};
 pub use pipeline::ScreenshotPipeline;

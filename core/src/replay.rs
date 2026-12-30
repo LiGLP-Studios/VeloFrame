@@ -245,6 +245,12 @@ impl PacketRing {
         self.store.ram_bytes() + (self.entries.capacity() * std::mem::size_of::<Entry>()) as u64
     }
 
+    /// Alles ab der laufenden Nummer `seq`; was davon schon überschrieben ist, fehlt.
+    fn since(&self, seq: u64) -> io::Result<Since> {
+        let from = (seq.max(self.first) - self.first).min(self.entries.len() as u64) as usize;
+        Ok(Since { packets: self.snapshot(from)?, next: self.first + self.entries.len() as u64 })
+    }
+
     /// Schnappschuss ab Eintrag `from` bis zum Ende.
     fn snapshot(&self, from: usize) -> io::Result<Packets> {
         let chosen = self.entries.range(from..);
@@ -253,6 +259,13 @@ impl PacketRing {
         let start = positions.first().map_or(self.written, |p| p.0);
         Ok(Packets { infos, positions, reader: self.store.reader(start, self.written)?, overwrite_at: start + self.store.capacity() })
     }
+}
+
+/// Neue Pakete für eine laufende Aufnahme.
+pub struct Since {
+    pub packets: Packets,
+    /// Damit geht es beim nächsten Mal weiter.
+    pub next: u64,
 }
 
 /// Pakete aus einem Puffer, lesbar ohne dessen Sperre.
@@ -366,6 +379,21 @@ impl ReplayBuffer {
         self.ring.written
     }
 
+    /// Laufende Nummer des letzten Keyframes: Hier beginnt eine Aufnahme, die jetzt startet.
+    pub fn last_key(&self) -> Option<u64> {
+        self.keys.back().copied()
+    }
+
+    pub fn parameter_sets(&self) -> &ParameterSets {
+        &self.sets
+    }
+
+    /// Alle Pakete ab der laufenden Nummer `seq`. Ist sie schon überschrieben, geht es am ältesten
+    /// Keyframe weiter (vorne im Ring liegt immer einer).
+    pub fn since(&self, seq: u64) -> io::Result<Since> {
+        self.ring.since(seq)
+    }
+
     /// Schnappschuss der letzten `seconds` Sekunden (oder des ganzen Puffers), beginnend am letzten
     /// Keyframe, der davor liegt. Der Clip ist also nie kürzer als gewünscht.
     pub fn snapshot(&self, seconds: Option<u32>) -> io::Result<Snapshot> {
@@ -423,6 +451,11 @@ impl AudioBuffer {
     /// Bis wohin (100 ns) der Ton reicht.
     pub fn end_time(&self) -> Option<i64> {
         self.ring.end_time()
+    }
+
+    /// Alle Pakete ab der laufenden Nummer `seq`.
+    pub fn since(&self, seq: u64) -> io::Result<Since> {
+        self.ring.since(seq)
     }
 
     /// Alle Pakete im Puffer (eine Kopie, wenige Millisekunden).

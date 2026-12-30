@@ -1,7 +1,7 @@
 //! Wählt beim Bauen das passende Plattform-Modul (Win, Mac, Linux).
 
 use veloframe_core::audio::{AudioDevice, AudioSetRequest, AudioStatus};
-use veloframe_core::clip::CursorSetRequest;
+use veloframe_core::clip::{CursorSetRequest, RecordRequest, RecordingResult, RecordingStatus};
 use veloframe_core::{BufferRequest, BufferStatus, ClipResult, Result, SaveClipRequest, ScreenshotRequest, ScreenshotResult};
 
 #[cfg(windows)]
@@ -80,6 +80,21 @@ mod imp {
                 .as_ref()
                 .ok_or_else(|| Error::InvalidRequest("Der Clip-Puffer läuft nicht.".into()))?
                 .save(request, &WinDesktop)
+        }
+
+        pub fn start_recording(&self, request: &RecordRequest) -> Result<RecordingStatus> {
+            self.recorder
+                .as_ref()
+                .ok_or_else(|| Error::InvalidRequest("Der Clip-Puffer läuft nicht.".into()))?
+                .start_recording(request, &WinDesktop)
+        }
+
+        pub fn stop_recording(&self) -> Result<RecordingResult> {
+            self.recorder.as_ref().ok_or_else(|| Error::InvalidRequest("Es läuft keine Aufnahme.".into()))?.stop_recording()
+        }
+
+        pub fn recover_recordings(&self, request: &RecordRequest) -> Vec<String> {
+            veloframe_win::recording::recover(&request.folder)
         }
 
         pub fn stop_buffer(&mut self) {
@@ -163,6 +178,15 @@ mod imp {
             match *self {}
         }
         pub fn save_clip(&self, _: &SaveClipRequest) -> Result<ClipResult> {
+            match *self {}
+        }
+        pub fn start_recording(&self, _: &RecordRequest) -> Result<RecordingStatus> {
+            match *self {}
+        }
+        pub fn stop_recording(&self) -> Result<RecordingResult> {
+            match *self {}
+        }
+        pub fn recover_recordings(&self, _: &RecordRequest) -> Vec<String> {
             match *self {}
         }
         pub fn stop_buffer(&mut self) {
