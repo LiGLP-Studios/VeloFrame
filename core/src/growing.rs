@@ -236,16 +236,25 @@ fn has_index(file: &mut File) -> io::Result<bool> {
     Ok(false)
 }
 
+/// Öffnet die Datei nur, wenn sie sonst niemand offen hat.
+fn open_unused(path: &Path) -> io::Result<File> {
+    let mut options = File::options();
+    options.read(true);
+    #[cfg(windows)]
+    std::os::windows::fs::OpenOptionsExt::share_mode(&mut options, 0);
+    options.open(path)
+}
+
 /// Rettet Aufnahmen, die ein Absturz unterbrochen hat: Was abspielbar ist, bekommt seinen endgültigen
 /// Namen; Reste ohne einen Sicherungspunkt (nur die ersten Sekunden) bleiben unangetastet liegen.
-/// Dateien, in die gerade geschrieben wird, lassen sich nicht umbenennen und bleiben ebenso.
+/// Dateien, in die gerade geschrieben wird (andere laufende Engine), bleiben ebenso.
 pub fn recover(folder: &Path) -> Vec<PathBuf> {
     let Ok(entries) = std::fs::read_dir(folder) else { return Vec::new() };
     entries
         .flatten()
         .map(|e| e.path())
         .filter(|p| p.file_name().is_some_and(|n| n.to_string_lossy().starts_with("Recording ") && n.to_string_lossy().ends_with(&format!(".{PART}"))))
-        .filter(|p| File::open(p).and_then(|mut f| has_index(&mut f)).unwrap_or(false))
+        .filter(|p| open_unused(p).and_then(|mut f| has_index(&mut f)).unwrap_or(false))
         .filter_map(|p| publish(&p).ok())
         .collect()
 }
@@ -366,10 +375,15 @@ mod tests {
         write("Recording a.mp4.part", true);
         write("Recording b.mp4.part", false);
         write("Anderes.mp4.part", true);
+        write("Recording c.mp4.part", true);
+        let _in_use = File::options().append(true).open(folder.join("Recording c.mp4.part")).unwrap();
         std::fs::write(folder.join("Recording a.mp4"), "schon da").unwrap();
         assert_eq!(recover(&folder), vec![folder.join("Recording a (1).mp4")]);
         assert!(folder.join("Recording b.mp4.part").exists() && folder.join("Anderes.mp4.part").exists());
         assert_eq!(std::fs::read(folder.join("Recording a.mp4")).unwrap(), b"schon da");
+        #[cfg(windows)]
+        assert!(folder.join("Recording c.mp4.part").exists(), "wird noch geschrieben");
+        drop(_in_use);
         std::fs::remove_dir_all(&folder).unwrap();
     }
 }
