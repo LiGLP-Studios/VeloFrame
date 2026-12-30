@@ -144,6 +144,14 @@ pub(crate) fn convert_packet(codec: VideoCodec, data: &[u8], out: Option<&mut Ve
     size
 }
 
+/// Hängt Parametersätze in MP4-Form (4 Byte Länge davor) an `out`.
+fn append_sets(sets: &ParameterSets, out: &mut Vec<u8>) {
+    for nal in sets.vps.iter().chain(&sets.sps).chain(&sets.pps) {
+        out.extend_from_slice(&(nal.len() as u32).to_be_bytes());
+        out.extend_from_slice(nal);
+    }
+}
+
 /// Entfernt die Schutzbytes (00 00 03 → 00 00), um Felder im SPS zu lesen.
 fn rbsp(nal_payload: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(nal_payload.len());
@@ -277,7 +285,9 @@ pub struct VideoTrack<'a> {
     pub sets: &'a ParameterSets,
     pub infos: &'a [PacketInfo],
     /// Neu kodierter Anfang mit eigenen Parametersätzen: Die ersten `n` Samples gehören zu diesen
-    /// (erste Sample-Beschreibung), der Rest zu `sets`.
+    /// (erste Sample-Beschreibung), der Rest zu `sets`. Zusätzlich stehen sie dann vor jedem Keyframe
+    /// im Datenstrom: Chromium (und damit WebView2) liest nur die erste Beschreibung und dekodiert den
+    /// Rest des Clips sonst mit den falschen Sätzen (kaputte Bildblöcke oder Abbruch).
     pub lead: Option<(&'a ParameterSets, usize)>,
     /// So viel später (100 ns) als das erste angezeigte Bild beginnt die Wiedergabe, per
     /// `media_time` in der Bearbeitungsliste. Nur benutzen, wenn kein Player mit Media Foundation
@@ -790,22 +800,32 @@ pub fn write_mp4(
         return Err(io::Error::new(io::ErrorKind::InvalidData, "Parametersätze des Videos fehlen."));
     }
 
-    // Durchgang 1: Größen und Zeiten.
-    let mut video_sizes = Vec::with_capacity(infos.len());
-    let mut buf = Vec::new();
-    for i in 0..infos.len() {
-        buf.clear();
-        packet(Packet::Video(i), &mut buf)?;
-        video_sizes.push(convert_packet(codec, &buf, None) as u32);
-    }
-    let base = infos[0].dts;
-    let timing = Timing::new(infos, video.skip);
     let lead = video.lead.filter(|&(_, n)| n > 0 && n < infos.len());
     if let Some((lead_sets, _)) = lead {
         if !lead_sets.is_complete(codec) {
             return Err(io::Error::new(io::ErrorKind::InvalidData, "Parametersätze des neu kodierten Anfangs fehlen."));
         }
     }
+    // Wechseln die Parametersätze im Clip, stehen sie auch vor jedem Keyframe (siehe `VideoTrack::lead`).
+    let inline_sets = |i: usize, out: &mut Vec<u8>| {
+        if let (Some((lead_sets, n)), true) = (lead, infos[i].key) {
+            append_sets(if i < n { lead_sets } else { sets }, out);
+        }
+    };
+
+    // Durchgang 1: Größen und Zeiten.
+    let mut converted = Vec::new();
+    let mut video_sizes = Vec::with_capacity(infos.len());
+    let mut buf = Vec::new();
+    for i in 0..infos.len() {
+        buf.clear();
+        packet(Packet::Video(i), &mut buf)?;
+        converted.clear();
+        inline_sets(i, &mut converted);
+        video_sizes.push((converted.len() + convert_packet(codec, &buf, None)) as u32);
+    }
+    let base = infos[0].dts;
+    let timing = Timing::new(infos, video.skip);
 
     let mut layouts = vec![TrackLayout { sizes: video_sizes, times: infos.iter().map(|i| i.dts).collect(), chunks: Vec::new() }];
     let mut placed: Vec<(usize, AudioPlacement)> = Vec::new();
@@ -860,7 +880,6 @@ pub fn write_mp4(
     out.write_all(&(mdat_header + mdat_payload).to_be_bytes())?;
 
     // Durchgang 2: Daten, Block für Block.
-    let mut converted = Vec::new();
     for &(_, track, c) in &order {
         let (first, count) = layouts[track].chunks[c];
         for i in first..first + count {
@@ -869,6 +888,7 @@ pub fn write_mp4(
             if track == 0 {
                 packet(Packet::Video(i), &mut buf)?;
                 converted.clear();
+                inline_sets(i, &mut converted);
                 convert_packet(codec, &buf, Some(&mut converted));
                 if converted.len() != expected {
                     return Err(io::Error::new(io::ErrorKind::InvalidData, "Paket hat sich beim Speichern verändert."));
@@ -1096,7 +1116,7 @@ mod tests {
         // Bild 0–2 neu kodiert (eigene Sätze), ab Bild 3 kopiert (Keyframe mit den Sätzen des Puffers).
         let packets: Vec<Vec<u8>> = (0..8)
             .map(|i| match i {
-                0 => annexb(&[sps_a, pps_a, &[0x65, 0]]),
+                0 => annexb(&[sps_a, pps_a, &[0x65, 9]]),
                 3 => annexb(&[sps_b, pps_b, &[0x65, 3]]),
                 _ => annexb(&[&[0x41, i as u8]]),
             })
@@ -1120,7 +1140,13 @@ mod tests {
         let stsc = find(stbl, &[b"stsc"], &[]);
         let runs: Vec<(u32, u32, u32)> = (0..u32_at(stsc, 4) as usize).map(|i| (u32_at(stsc, 8 + i * 12), u32_at(stsc, 12 + i * 12), u32_at(stsc, 16 + i * 12))).collect();
         assert_eq!(runs, [(1, 3, 1), (2, 5, 2)]);
-        assert_eq!(sample_locations(stbl).len(), 8);
+        // Vor jedem Keyframe stehen die passenden Sätze auch im Datenstrom, sonst nirgends.
+        let mp4_form = |nals: &[&[u8]]| nals.iter().flat_map(|n| [&(n.len() as u32).to_be_bytes()[..], n].concat()).collect::<Vec<u8>>();
+        let samples: Vec<&[u8]> = sample_locations(stbl).iter().map(|&(at, size)| &file[at as usize..at as usize + size as usize]).collect();
+        assert_eq!(samples.len(), 8);
+        assert_eq!(samples[0], mp4_form(&[sps_a, pps_a, &[0x65, 9]]));
+        assert_eq!(samples[3], mp4_form(&[sps_b, pps_b, &[0x65, 3]]));
+        assert_eq!(samples[4], mp4_form(&[&[0x41, 4]]));
     }
 
     #[test]
