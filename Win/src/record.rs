@@ -79,6 +79,11 @@ struct Shared {
 /// kurz halten, damit mehrere Clips hintereinander schnell sind, dann freigeben.
 const SMART_START_KEEP: Duration = Duration::from_secs(30);
 
+/// So lange darf das Neu-Kodieren des Clip-Anfangs das Speichern aufhalten. Normal reichen 0,3–0,8 s;
+/// belegt ein Spiel GPU und CPU, waren es bis zu 5,7 s. Dann beginnt der Clip lieber am Keyframe
+/// davor (höchstens einen GOP früher, es fehlt nichts) und ist sofort da.
+const SMART_START_BUDGET: Duration = Duration::from_millis(1000);
+
 /// So lange bleibt ein Fehler im Status stehen, nachdem er zuletzt auftrat. Kurze Störungen (UAC,
 /// Vollbildwechsel) sieht die Anwendung so noch, ein behobener Fehler verschwindet danach wieder.
 const ERROR_HOLD: Duration = Duration::from_secs(5);
@@ -112,7 +117,8 @@ pub struct Recorder {
     frames: mpsc::Sender<FrameRequest>,
     /// GPU und Encoder für den bildgenauen Anfang, nach dem ersten Clip bereitgehalten, mit der Zeit
     /// der letzten Benutzung (siehe `release_idle`).
-    smart_start: Mutex<Option<(smartstart::SmartStart, Instant)>>,
+    /// Gesperrt, solange ein Clip-Anfang kodiert wird.
+    smart_start: Arc<Mutex<Option<(smartstart::SmartStart, Instant)>>>,
     /// Mauszeiger ins Video zeichnen (gilt ab dem nächsten Bild).
     cursor: Arc<AtomicBool>,
     audio: Option<AudioRecorder>,
@@ -591,7 +597,7 @@ impl Recorder {
             }
             None => (None, None),
         };
-        Ok(Self { stop, shared, thread: Some(thread), plan, screen, luid, frames: frames_tx, smart_start: Mutex::new(None), cursor, audio, audio_error })
+        Ok(Self { stop, shared, thread: Some(thread), plan, screen, luid, frames: frames_tx, smart_start: Arc::new(Mutex::new(None)), cursor, audio, audio_error })
     }
 
     /// Mauszeiger im Video ein- oder ausschalten, während der Puffer läuft (ab dem nächsten Bild).
@@ -627,33 +633,60 @@ impl Recorder {
     }
 
     /// Kodiert den Anfang neu: Bilder mit Anzeigezeit in `start..end` aus den Paketen `0..until` des
-    /// Schnappschusses (Keyframe bis vor den nächsten Keyframe).
+    /// Schnappschusses (Keyframe bis vor den nächsten Keyframe). Läuft in einem eigenen Thread und
+    /// wartet höchstens [`SMART_START_BUDGET`]; dauert es länger, macht der Thread GPU und Encoder
+    /// noch für den nächsten Clip bereit, und dieser hier kommt ohne ihn aus.
     fn reencode_lead(&self, snapshot: &veloframe_core::replay::Snapshot, until: usize, start: i64, end: i64) -> Result<smartstart::Lead> {
+        let begun = Instant::now();
         let mut gop = Vec::with_capacity(until);
         for i in 0..until {
             let mut data = Vec::new();
             snapshot.packets.packet(i, &mut data).map_err(|e| Error::Save(e.to_string()))?;
             gop.push((data, snapshot.packets.infos[i]));
         }
-        let mut smart = self.smart_start.lock().unwrap();
-        if smart.is_none() {
-            let t = Instant::now();
-            *smart = Some((smartstart::SmartStart::new(Gpu::new(&adapter_by_luid(self.luid)?)?, &self.plan), t));
-            if crate::trace() {
-                eprintln!("trace: Speichern: GPU-Gerät nach {:.0} ms", t.elapsed().as_secs_f64() * 1000.0);
-            }
-        }
-        let (smart, used) = smart.as_mut().unwrap();
-        let lead = smart.reencode(&snapshot.sets, &gop, start, end);
-        *used = Instant::now();
-        lead
+        let (smart_start, stop, plan, luid, sets) = (self.smart_start.clone(), self.stop.clone(), self.plan.clone(), self.luid, snapshot.sets.clone());
+        let (reply, answer) = mpsc::channel();
+        std::thread::Builder::new()
+            .name("veloframe-anfang".into())
+            .spawn(move || {
+                let _raised = crate::threads::Raised::current();
+                // Belegt: Der Anfang des vorigen Clips ist noch nicht fertig. Nicht anstellen.
+                let Ok(mut smart) = smart_start.try_lock() else {
+                    let _ = reply.send(Err(Error::Save("Bildgenauer Anfang: noch mit dem vorigen Clip beschäftigt.".into())));
+                    return;
+                };
+                let lead = (|| {
+                    if smart.is_none() {
+                        let t = Instant::now();
+                        *smart = Some((smartstart::SmartStart::new(Gpu::new(&adapter_by_luid(luid)?)?, &plan), t));
+                        if crate::trace() {
+                            eprintln!("trace: Speichern: GPU-Gerät nach {:.0} ms", t.elapsed().as_secs_f64() * 1000.0);
+                        }
+                    }
+                    let (smart, used) = smart.as_mut().unwrap();
+                    let lead = smart.reencode(&sets, &gop, start, end);
+                    *used = Instant::now();
+                    lead
+                })();
+                // Der Puffer wurde inzwischen beendet und konnte hier nicht aufräumen.
+                if stop.load(Ordering::Relaxed) {
+                    *smart = None;
+                }
+                drop(smart);
+                let _ = reply.send(lead);
+            })
+            .map_err(|e| Error::Save(format!("Bildgenauer Anfang: {e}")))?;
+        answer
+            .recv_timeout(SMART_START_BUDGET.saturating_sub(begun.elapsed()))
+            .map_err(|_| Error::Save("Bildgenauer Anfang: dauert zu lange.".into()))?
     }
 
     /// Gibt GPU-Gerät und Encoder für den bildgenauen Anfang frei, wenn seit [`SMART_START_KEEP`] kein
     /// Clip sie gebraucht hat. Der nächste Clip richtet sie neu ein (das kostet ihn 0,2–0,35 s, unter
     /// Spiellast gemessen bis 1,7 s); wer in kurzen Abständen speichert, merkt davon nichts.
     pub fn release_idle(&self) {
-        let mut smart = self.smart_start.lock().unwrap();
+        // Belegt: Ein Clip-Anfang wird gerade kodiert, also nichts freizugeben.
+        let Ok(mut smart) = self.smart_start.try_lock() else { return };
         if smart.as_ref().is_some_and(|(_, used)| used.elapsed() >= SMART_START_KEEP) {
             *smart = None;
         }
@@ -668,6 +701,7 @@ impl Recorder {
     /// kann den Clip dann abspielen, alle anderen wenden sie richtig an).
     pub fn save(&self, request: &SaveClipRequest, desktop: &impl Desktop) -> Result<ClipResult> {
         let start = Instant::now();
+        let _raised = crate::threads::Raised::current();
         if !request.folder.is_absolute() {
             return Err(Error::InvalidRequest("Der Speicherort muss ein vollständiger Pfad sein.".into()));
         }
@@ -694,7 +728,7 @@ impl Recorder {
             let lead_end = all[until..].iter().map(|i| i.pts).min().unwrap_or(video_end);
             if smartstart::decoder_available(snapshot.codec) {
                 let begun = Instant::now();
-                // Klappt das Neu-Kodieren nicht, beginnt der Clip am Keyframe (wie bisher).
+                // Klappt das Neu-Kodieren nicht (rechtzeitig), beginnt der Clip am Keyframe.
                 if let Ok(mut reencoded) = self.reencode_lead(&snapshot, until, first_shown, lead_end) {
                     // Dekodierzeiten vor den kopierten Teil legen: Das letzte neue Bild wird vor dem
                     // nächsten Keyframe dekodiert, auch wenn dessen Dekodierzeit vor seiner Anzeige liegt.
@@ -815,9 +849,12 @@ impl Recorder {
     }
 
     fn shutdown(&mut self) {
-        self.smart_start.lock().unwrap().take();
-        self.audio = None;
         self.stop.store(true, Ordering::Relaxed);
+        // Wird gerade noch ein Clip-Anfang kodiert, räumt dessen Thread selbst auf (er sieht `stop`).
+        if let Ok(mut smart) = self.smart_start.try_lock() {
+            smart.take();
+        }
+        self.audio = None;
         if let Some(thread) = self.thread.take() {
             let _ = thread.join();
         }

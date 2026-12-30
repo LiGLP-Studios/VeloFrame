@@ -12,7 +12,8 @@ use std::collections::HashSet;
 use windows::Win32::Foundation::{CloseHandle, FILETIME};
 use windows::Win32::System::Diagnostics::ToolHelp::{CreateToolhelp32Snapshot, TH32CS_SNAPTHREAD, THREADENTRY32, Thread32First, Thread32Next};
 use windows::Win32::System::Threading::{
-    GetCurrentProcessId, GetCurrentThreadId, GetThreadPriority, GetThreadTimes, OpenThread, SetThreadPriority, THREAD_PRIORITY_HIGHEST,
+    GetCurrentProcessId, GetCurrentThread, GetCurrentThreadId, GetThreadPriority, GetThreadTimes, OpenThread, SetThreadPriority, THREAD_PRIORITY,
+    THREAD_PRIORITY_HIGHEST,
     THREAD_QUERY_LIMITED_INFORMATION, THREAD_SET_LIMITED_INFORMATION,
 };
 
@@ -52,6 +53,26 @@ pub(crate) fn raise_new(before: &HashSet<u32>) -> Vec<u32> {
         }
     }
     raised
+}
+
+/// Hebt den aufrufenden Thread an, solange der Wert lebt: Speichern soll auch dann gleich beginnen,
+/// wenn ein Spiel alle Kerne belegt.
+pub(crate) struct Raised(i32);
+
+impl Raised {
+    pub fn current() -> Self {
+        unsafe {
+            let before = GetThreadPriority(GetCurrentThread());
+            let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
+            Self(before)
+        }
+    }
+}
+
+impl Drop for Raised {
+    fn drop(&mut self) {
+        let _ = unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY(self.0)) };
+    }
 }
 
 /// Rechenzeit (ms) und Priorität je Thread dieses Prozesses, die meistbeschäftigten zuerst (zum Messen).

@@ -83,7 +83,7 @@ Done so far:
 - **Parameter sets:** if the new part's parameter sets differ, the video track gets a second sample description (`stsd` with 2 entries, `stsc` switches exactly at the boundary, unit-tested). With NVENC they are identical, so the clip has one entry.
 - **No decoder for the codec** (HEVC on Windows 10 without "HEVC Video Extensions", as on this PC): the edit list sets the start (`media_time`). The Windows player cannot play such a clip anyway, and all other players handle the edit list correctly.
 - **Warm encoder:** GPU device and the second encoder are kept after the first clip, for the lifetime of the buffer. On reuse: `NOTIFY_START_OF_STREAM` plus a forced keyframe. Without the new stream start the encoder accepted no more frames after draining (found and fixed).
-- **Fallback:** if re-encoding fails, the clip starts at the keyframe as before (`start: "keyframe"`).
+- **Fallback:** if re-encoding fails or takes longer than 1 s, the clip starts at the keyframe as before (`start: "keyframe"`).
 - **Protocol (`save-clip` result):** new fields `startOffsetMs`, `start` (`reencoded` / `edit-list` / `keyframe`) and `startEncodeMs`. Without `seconds`, the clip is as long as the buffer setting; before, it could be up to one GOP longer.
 
 **Measured (`veloframe-bench start long h264`, NVENC, 1 s GOP):** 6 of 6 clips exactly as long as requested (3, 4, 5, 7, 10, 15 s → 3.000 … 15.000 s), frame count right, first frame at 0 in the Windows decoder.

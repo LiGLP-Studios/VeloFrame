@@ -445,11 +445,41 @@ impl Drop for HardwareEncoder {
                 let _ = shutdown.Shutdown();
             }
             let _ = self.activate.ShutdownObject();
-            ManuallyDrop::drop(&mut self.events);
-            ManuallyDrop::drop(&mut self.transform);
-            ManuallyDrop::drop(&mut self.activate);
-            ManuallyDrop::drop(&mut self.allocator);
-            ManuallyDrop::drop(&mut self.manager);
+            release_later(Retired {
+                _events: ManuallyDrop::take(&mut self.events),
+                _transform: ManuallyDrop::take(&mut self.transform),
+                _activate: ManuallyDrop::take(&mut self.activate),
+                _allocator: ManuallyDrop::take(&mut self.allocator),
+                _manager: ManuallyDrop::take(&mut self.manager),
+            });
         }
     }
+}
+
+/// So lange bleibt ein abgeschlossener Encoder noch im Speicher (siehe `release_later`).
+const RETIRE: std::time::Duration = std::time::Duration::from_secs(3);
+
+/// Ein abgeschlossener Encoder, der nur noch freigegeben werden muss (Reihenfolge = Abbau).
+struct Retired {
+    _events: IMFMediaEventGenerator,
+    _transform: IMFTransform,
+    _activate: IMFActivate,
+    _allocator: IMFVideoSampleAllocatorEx,
+    _manager: IMFDXGIDeviceManager,
+}
+
+// SAFETY: COM-Objekte im Multithread-Apartment; nach dem Abschließen fasst sie nur noch dieser eine Thread an.
+unsafe impl Send for Retired {}
+
+/// Gibt einen abgeschlossenen Encoder erst nach [`RETIRE`] frei. Der NVIDIA-Encoder hat nach
+/// „fertig“ und `Shutdown` manchmal noch einen Auftrag in der Warteschlange von Media Foundation
+/// (RTWorkQ). Ist das Objekt dann schon weg, greift er auf eine gelöschte Sperre zu, und die ganze
+/// Engine stürzt ab (0xc0000005 in ntdll, aufgerufen aus nvEncMFTH264x.dll; unter Spiellast in etwa
+/// jedem fünften Abbau). Die Encoder-Sitzung selbst endet schon mit `Shutdown`.
+fn release_later(encoder: Retired) {
+    // Klappt der Thread nicht, gibt `spawn` die Objekte sofort frei (wie früher).
+    let _ = std::thread::Builder::new().name("veloframe-abbau".into()).spawn(move || {
+        std::thread::sleep(RETIRE);
+        drop(encoder);
+    });
 }
