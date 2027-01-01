@@ -215,7 +215,7 @@ Hardware tests (ignored by default, `cargo test -p veloframe-win --release -- --
 - `Win/src/smartstart.rs` (new), `Win/src/encode.rs` (`finish`, `restart`), `Win/src/aac.rs` (test switch), `Win/src/verify.rs` (crops, all audio tracks, first frame time), `Win/src/synctest.rs` (cursor shape), `Win/src/lib.rs`
 - `engine/src/lib.rs`, `engine/src/platform.rs`, `engine/src/commands.rs`: `set_cursor` / `cursor-set`
 - `bench/src/main.rs`, `bench/src/gameload.rs` (new): the new commands above
-- Docs: `README.md`, `docs/CLIP-ENGINE.md`, `docs/ARCHITECTURE.md`; website `../website/docs.html` and `../website/en/docs.html` (not in this repository)
+- Docs: `README.md`, `docs/CLIP-ENGINE.md`, `docs/ARCHITECTURE.md`; website `docs.html` and `en/docs.html` in the [VeloFrame-Website](https://github.com/LiGLP-Studios/VeloFrame-Website) repository
 
 ## Next steps
 
