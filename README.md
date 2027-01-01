@@ -113,6 +113,7 @@ cargo build --release      # target/release/veloframe.exe
 cargo test --workspace
 cargo run --release -p veloframe-bench -- encode "Screenshot.png"   # compare encoders
 cargo run --release -p veloframe-bench -- capture 20                 # measure real screenshots
+cargo run --release -p veloframe-bench -- mp4                        # write a synthetic 100 MB clip (MP4 writer only)
 cargo run --release -p veloframe-bench -- memory                     # memory after each step
 cargo run --release -p veloframe-bench -- clip performance 30        # measure the clip buffer, save and verify a clip
 cargo run --release -p veloframe-bench -- clip long 60

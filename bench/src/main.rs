@@ -3,6 +3,7 @@
 //! ```text
 //! veloframe-bench encode <bild.png>...   Encoder vergleichen (bisher, 1 Kern  vs.  VeloFrame, alle Kerne)
 //! veloframe-bench capture [anzahl]       echte Screenshots des Hauptbildschirms über die Engine
+//! veloframe-bench mp4                    Clip schreiben ohne Aufnahme: 60 s, 100 MB künstliches H.264 aus dem RAM
 //! veloframe-bench memory                 Arbeitsspeicher nach jedem Schritt (Start, Engine, Vorwärmen, Screenshots)
 //! veloframe-bench clip [modus] [sek] [laufzeit] [codec] [ton]   Clip-Puffer messen (RAM, CPU, Bitrate), Clip speichern und prüfen
 //! veloframe-bench audio                  Tongeräte auflisten
@@ -1266,11 +1267,75 @@ fn memory() -> Result<(), String> {
     Ok(())
 }
 
+/// Schreibt einen künstlichen Clip (H.264, 60 s, 60 Bilder/s, rund 100 MB) in den Speicher: nur die
+/// Arbeit des MP4-Writers, ohne Platte und Aufnahme. Die Prüfsumme zeigt, ob zwei Stände der Engine
+/// dieselbe Datei erzeugen.
+fn mp4() -> Result<(), String> {
+    use veloframe_core::mp4::{PacketInfo, Packet, ParameterSets, VideoTrack, write_mp4};
+    const FRAMES: i64 = 3600;
+    let mut seed = 0x9E37_79B9_7F4A_7C15u64;
+    let mut random = move || {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        seed
+    };
+    let mut packets = Vec::with_capacity(FRAMES as usize);
+    let mut infos = Vec::with_capacity(FRAMES as usize);
+    for i in 0..FRAMES {
+        let key = i % 120 == 0;
+        let mut data = Vec::new();
+        if key {
+            data.extend_from_slice(&[0, 0, 0, 1, 0x67, 0x64, 0, 0x28, 0xAC, 0, 0, 0, 1, 0x68, 0xEE, 0x3C]);
+        }
+        data.extend_from_slice(&[0, 0, 0, 1, if key { 0x65 } else { 0x41 }]);
+        let start = data.len();
+        while data.len() < start + if key { 120_000 } else { 27_000 } {
+            data.extend_from_slice(&random().to_le_bytes());
+        }
+        // Wie ein echter Encoder: nach zwei Nullen nie ein Byte unter 4 (sonst wäre es ein Startcode).
+        for at in start + 2..data.len() {
+            if data[at - 2] == 0 && data[at - 1] == 0 && data[at] < 4 {
+                data[at] = 4;
+            }
+        }
+        *data.last_mut().unwrap() = 0x80;
+        let time = |i: i64| i * 10_000_000 / 60;
+        infos.push(PacketInfo { pts: time(i), dts: time(i), duration: time(i + 1) - time(i), key });
+        packets.push(data);
+    }
+    let sets = ParameterSets::from_packet(veloframe::VideoCodec::H264, &packets[0]);
+    let video = VideoTrack { codec: veloframe::VideoCodec::H264, width: 1920, height: 1080, sets: &sets, infos: &infos, lead: None, skip: 0 };
+    let (best, middle, bytes) = measure(|| {
+        let mut out = Vec::with_capacity(110 << 20);
+        write_mp4(&mut out, &video, &[], |p, buf| {
+            let Packet::Video(i) = p else { unreachable!() };
+            buf.clear();
+            buf.extend_from_slice(&packets[i]);
+            Ok(())
+        })
+        .expect("Clip schreiben");
+        out
+    });
+    let mut out = Vec::new();
+    write_mp4(&mut out, &video, &[], |p, buf| {
+        let Packet::Video(i) = p else { unreachable!() };
+        buf.clear();
+        buf.extend_from_slice(&packets[i]);
+        Ok(())
+    })
+    .map_err(|e| e.to_string())?;
+    let sum = out.iter().fold(0xcbf2_9ce4_8422_2325u64, |h, &b| (h ^ b as u64).wrapping_mul(0x0100_0000_01b3));
+    println!("{:.0} MB, {FRAMES} Bilder: Bestwert {best:.0} ms, Median {middle:.0} ms, Prüfsumme {sum:016x}", bytes as f64 / 1e6);
+    Ok(())
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let result = match args.first().map(String::as_str) {
         Some("encode") => encode(&args[1..].iter().map(PathBuf::from).collect::<Vec<_>>()),
         Some("capture") => capture(args.get(1).and_then(|n| n.parse().ok()).unwrap_or(20)),
+        Some("mp4") => mp4(),
         Some("memory") => memory(),
         #[cfg(windows)]
         Some("clip") => {
