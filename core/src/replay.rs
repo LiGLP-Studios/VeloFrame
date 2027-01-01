@@ -306,16 +306,18 @@ pub struct ReplayBuffer {
     keys: VecDeque<u64>,
     window: i64,
     sets: ParameterSets,
+    /// Ein Bild ging verloren: bis zum nächsten Keyframe nichts mehr annehmen.
+    need_key: bool,
 }
 
 impl ReplayBuffer {
     pub fn new(codec: VideoCodec, seconds: u32, store: Box<dyn Store>) -> Self {
-        Self { codec, ring: PacketRing::new(store), keys: VecDeque::new(), window: seconds as i64 * TICKS_PER_SECOND, sets: ParameterSets::default() }
+        Self { codec, ring: PacketRing::new(store), keys: VecDeque::new(), window: seconds as i64 * TICKS_PER_SECOND, sets: ParameterSets::default(), need_key: false }
     }
 
     /// Fügt ein Paket hinzu und wirft Altes weg, das nicht mehr gebraucht wird.
     pub fn push(&mut self, data: &[u8], info: PacketInfo) -> io::Result<()> {
-        if self.ring.entries.is_empty() && !info.key {
+        if (self.need_key || self.ring.entries.is_empty()) && !info.key {
             return Ok(()); // ohne Keyframe vorne ist nichts abspielbar
         }
         let len = data.len() as u64;
@@ -334,9 +336,16 @@ impl ReplayBuffer {
             if self.ring.entries.is_empty() {
                 self.keys.clear();
             }
-            self.keys.push_back(self.ring.first + self.ring.entries.len() as u64);
         }
-        self.ring.append(data, info)?;
+        let seq = self.ring.first + self.ring.entries.len() as u64;
+        if let Err(e) = self.ring.append(data, info) {
+            self.need_key = true;
+            return Err(e);
+        }
+        if info.key {
+            self.need_key = false;
+            self.keys.push_back(seq);
+        }
 
         // Zeitfenster: vorne darf ein GOP weg, sobald der nächste Keyframe allein das Fenster abdeckt.
         let end = info.dts + info.duration;
@@ -552,6 +561,52 @@ mod tests {
         assert!(buffer.snapshot(None).is_err());
         buffer.push(&packet(1, true), PacketInfo { pts: F, dts: F, duration: F, key: true }).unwrap();
         assert_eq!(frame_numbers(&buffer.snapshot(None).unwrap()), vec![1]);
+    }
+
+    /// Ablage, die auf Wunsch nichts mehr annimmt, wie eine volle Platte.
+    struct FullDisk {
+        inner: RamStore,
+        full: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    }
+
+    impl Store for FullDisk {
+        fn capacity(&self) -> u64 {
+            self.inner.capacity()
+        }
+        fn write(&mut self, position: u64, data: &[u8]) -> io::Result<()> {
+            if self.full.load(std::sync::atomic::Ordering::Relaxed) {
+                return Err(io::Error::from(io::ErrorKind::StorageFull));
+            }
+            self.inner.write(position, data)
+        }
+        fn reader(&self, start: u64, end: u64) -> io::Result<RangeReader> {
+            self.inner.reader(start, end)
+        }
+        fn ram_bytes(&self) -> u64 {
+            self.inner.ram_bytes()
+        }
+    }
+
+    #[test]
+    fn a_full_disk_neither_panics_nor_leaves_clips_without_a_keyframe() {
+        use std::sync::atomic::Ordering;
+        let full = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let mut buffer = ReplayBuffer::new(VideoCodec::H264, 60, Box::new(FullDisk { inner: RamStore::new(100_000), full: full.clone() }));
+        fill(&mut buffer, 10, 10);
+        let push = |buffer: &mut ReplayBuffer, i: i64| buffer.push(&packet(i, i % 10 == 0), PacketInfo { pts: i * F, dts: i * F, duration: F, key: i % 10 == 0 });
+        // Die Platte läuft genau am Keyframe voll: Der Clip enthält weiter nur das vorher Geschriebene.
+        full.store(true, Ordering::Relaxed);
+        assert!(push(&mut buffer, 10).is_err());
+        assert_eq!(frame_numbers(&buffer.snapshot(Some(1)).unwrap()), (0..10).collect::<Vec<u32>>());
+        // Wieder Platz: Bilder ohne ihren Keyframe werden verworfen, ab dem nächsten geht es weiter.
+        full.store(false, Ordering::Relaxed);
+        for i in 11..25 {
+            push(&mut buffer, i).unwrap();
+        }
+        assert_eq!(frame_numbers(&buffer.snapshot(None).unwrap()), (0..10).chain(20..25).collect::<Vec<u32>>());
+        let snap = buffer.snapshot(Some(0)).unwrap();
+        assert!(snap.packets.infos[0].key);
+        assert_eq!(frame_numbers(&snap), (20..25).collect::<Vec<u32>>());
     }
 
     #[test]

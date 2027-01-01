@@ -287,7 +287,10 @@ fn drain(encoder: &mut HardwareEncoder, shared: &Mutex<Shared>) -> Result<()> {
             buffer.set_parameter_sets(sets.clone());
         }
         if let Err(e) = buffer.push(data, info) {
-            shared.status.error = Some(format!("Puffer: {e}"));
+            shared.status.error = Some(match e.kind() {
+                std::io::ErrorKind::StorageFull => "Auf dem Laufwerk des Clip-Puffers ist kein Platz mehr. Sobald wieder Platz ist, geht es von selbst weiter.".into(),
+                _ => format!("Puffer: {e}"),
+            });
             shared.error_at = Some(Instant::now());
         }
     })
