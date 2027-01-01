@@ -91,7 +91,7 @@ Verified: H.264 clips with the Windows decoder (all frames, correct duration, mi
 
 - Audio: device changes are implemented but not yet measured on hardware; the microphone is measured (see [STATUS-WIN-1.0.md](STATUS-WIN-1.0.md)). The A/V offset per recording varies by a few ms with the phase between the capture clock and the display refresh.
 - One screen per buffer. Rotated screens are supported but not yet tested on a rotated monitor.
-- The frame-accurate start costs save time: 150–530 ms with NVENC and a 1 s GOP (Long), more with a 2 s GOP or a weaker GPU (measured up to 1.2 s on an Intel HD 530). Under a synthetic game load 0.5–1.4 s; the first clip 2.2 s, because GPU device, encoder and decoder for it are only set up then.
+- The frame-accurate start costs save time: 150–530 ms with NVENC and a 1 s GOP (Long), more with a 2 s GOP or a weaker GPU (measured up to 1.2 s on an Intel HD 530). Under a synthetic game load 0.5–1.4 s; the first clip about 1.0 s, because GPU device, encoder and decoder for it are only set up then and the re-encoding has a time limit.
 - Dropped frames while playing: 8–20 % were measured with Minecraft on an RTX 3050 with a 4-core CPU before the encoder threads were raised. Under a synthetic game load it is now 0 % (Long) and 0 % (Performance); not yet checked again with a real game.
 - A buffer started while the display is off records nothing until the display comes back.
 - Windows 10 only plays HEVC with the "HEVC Video Extensions" from the Microsoft Store; browsers (Chrome, Edge, Electron) play HEVC with hardware support. For maximum compatibility use `codec: "h264"`.

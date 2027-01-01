@@ -179,7 +179,7 @@ Same PC, 1920×1080 @ 60 fps. Details in [docs/STATUS-WIN-1.0.md](docs/STATUS-WI
 | Game start (fullscreen) while recording | video keeps running (2 capture restarts); before the fix it froze | video keeps running |
 | Dropped frames while playing (Minecraft fullscreen, same GPU), before the fix | 8–20 % (Long: about 60 % encoder busy, 40 % thread late) | |
 | Dropped frames under a synthetic game load (`gameload`: GPU-bound, all 4 cores busy) | Long 0 %, Performance 0 %; the last commit 7.2 % and 6.8 % | under 1 %; still to be checked with a real game |
-| Saving with frame-accurate start under that load | 0.5–1.4 s, the first clip 2.2 s (before: 6.6 s with Minecraft) | |
+| Saving with frame-accurate start under that load | 0.5–1.4 s, the first clip about 1.0 s (before: 6.6 s with Minecraft) | |
 
 ### Encoders, 1920×1080 game scene (`veloframe-bench encode`)
 

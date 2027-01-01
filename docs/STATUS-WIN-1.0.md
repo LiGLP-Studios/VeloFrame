@@ -180,7 +180,7 @@ The first long run dropped 1–15 % of the frames per minute (earlier: 0.4–1.6
 | Saving at the end | Long 120 s clip: 4.7 s, 6678 instead of 7200 frames; Performance 30 s: 0.34 s | Long 120 s clip: 4.0 s, all 7200 frames; Performance 30 s: 0.77 s |
 | "Game" frame rate while recording | 49.5 frames/s (51.6 without recording) | 49.5 frames/s (51.6 without recording) |
 
-- Under this load, saving with frame-accurate start: 0.5–1.4 s per clip, the first clip 2.2 s (1.7 s of it set up GPU device, encoder and decoder, which happens only once). Before: 6.6 s with Minecraft.
+- Under this load, saving with frame-accurate start: 0.5–1.4 s per clip, the first clip 2.2 s (1.7 s of it set up GPU device, encoder and decoder, which happens only once). Before: 6.6 s with Minecraft. Measured again on 2026-12-31 with the time limit for the clip start: the first clip takes about 1.0 s.
 - **Not yet verified with a real game.** The next run with Minecraft shows whether the drops are gone there too.
 - Recording the second screen (Intel HD 530) while the game runs drops about two thirds of the frames, with the old and the new code alike. Not looked at.
 
@@ -224,5 +224,5 @@ Hardware tests (ignored by default, `cargo test -p veloframe-win --release -- --
    - Unplugging the headset and changing the default device (W5): `veloframe-bench devices 60`.
    - Resolution change, UAC and sleep while recording (W6). `captureRestarts` and `screenUpdates` in `longrun` now show whether the video keeps running.
 2. Minecraft (or another game) while `longrun` runs, per mode, with the final code: check that the drops are gone with a real game too, then a full hour per mode.
-3. Optional: set up the encoder for the frame-accurate start right when the buffer starts instead of at the first save. The first clip under game load would then save in about 0.5 s instead of 2.2 s; it costs a second encoder session for as long as the buffer runs.
+3. Dropped: setting up the encoder for the frame-accurate start together with the buffer. Tried and measured on 2026-12-31, it brought nothing: 660–870 ms prepared against 640–720 ms without when idle, about 1.0 s either way under game load. It would only have kept a second encoder session open.
 4. Then add the remaining numbers to README and CLIP-ENGINE.md and remove the limitations that are verified.
