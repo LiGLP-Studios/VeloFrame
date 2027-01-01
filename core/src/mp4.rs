@@ -49,12 +49,18 @@ pub struct PacketInfo {
 pub fn nal_units(data: &[u8]) -> Vec<&[u8]> {
     let mut starts = Vec::new();
     let mut i = 0;
+    // Zuerst das dritte Byte ansehen: Ist es größer als 1, kann an keiner der drei Stellen ein Startcode
+    // beginnen. So reicht meist jedes dritte Byte.
     while i + 3 <= data.len() {
-        if data[i] == 0 && data[i + 1] == 0 && data[i + 2] == 1 {
-            starts.push(i + 3);
-            i += 3;
-        } else {
-            i += 1;
+        match data[i + 2] {
+            0 => i += 1,
+            1 => {
+                if data[i] == 0 && data[i + 1] == 0 {
+                    starts.push(i + 3);
+                }
+                i += 3;
+            }
+            _ => i += 3,
         }
     }
     let mut units = Vec::with_capacity(starts.len());
@@ -923,6 +929,32 @@ mod tests {
             out.extend_from_slice(nal);
         }
         out
+    }
+
+    #[test]
+    fn start_code_search_finds_the_same_units_as_checking_every_byte() {
+        fn every_byte(data: &[u8]) -> Vec<&[u8]> {
+            let mut starts = Vec::new();
+            let mut i = 0;
+            while i + 3 <= data.len() {
+                if data[i..i + 3] == [0, 0, 1] {
+                    starts.push(i + 3);
+                    i += 3;
+                } else {
+                    i += 1;
+                }
+            }
+            let ends = starts.iter().skip(1).map(|s| s - 3).chain([data.len()]);
+            let trimmed = starts.iter().zip(ends).map(|(&s, e)| &data[s..s + data[s..e].iter().rposition(|&b| b != 0).map_or(0, |p| p + 1)]);
+            trimmed.filter(|u| !u.is_empty()).collect()
+        }
+        // Alle Folgen der Länge 0 bis 8 aus den Bytes 0 bis 3.
+        for len in 0..=8u32 {
+            for n in 0..4u32.pow(len) {
+                let data: Vec<u8> = (0..len).map(|i| (n >> (2 * i) & 3) as u8).collect();
+                assert_eq!(nal_units(&data), every_byte(&data), "{data:?}");
+            }
+        }
     }
 
     /// Geht die Boxen einer Ebene durch: (Typ, Inhalt).
