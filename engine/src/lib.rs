@@ -142,7 +142,8 @@ impl Engine {
         self.platform.set_host_process(pid)
     }
 
-    /// Beendet den Clip-Puffer und gibt Speicher, GPU und Encoder frei.
+    /// Beendet den Clip-Puffer und gibt Speicher, GPU und Encoder frei. Die Aufnahme für Screenshots ist
+    /// danach geschlossen; `warm_up` öffnet sie vorab wieder (`veloframe.exe` tut das selbst).
     pub fn stop_buffer(&mut self) {
         self.platform.stop_buffer()
     }

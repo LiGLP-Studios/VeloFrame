@@ -55,7 +55,7 @@ Start `veloframe.exe` and send one JSON message per line on stdin; answers arriv
 | `ping` | | `"pong"` |
 | `version` | | Engine, version, active capture source |
 | `system-check` | | GPUs, monitors, HDR, encoders, available capture paths |
-| `warm-up` | | Open capture on all screens up front (`veloframe.exe` does this on start) |
+| `warm-up` | | Open capture on all screens up front (`veloframe.exe` does this by itself after 500 ms without a request) |
 | `screenshot` | `format` (`png`/`jpeg`), `quality`, `cursor`, `area` (`screen`/`window`), `screen`, `folder`, `clipboard` | Path, size, bytes, source, per-step timings (`captureMs`, `encodeMs`, `writeMs`, `totalMs`, `clipboardMs`) |
 | `copy` | `path` | Copy the last screenshot to the clipboard again, otherwise error `not-cached` |
 | `buffer-start` | `mode` (`performance`/`long`), `seconds`, `fps`, `quality` (`low`…`ultra`), `resolution` (`native`, `1440p`, `1080p`, `720p`), `screen`, optional `codec` (`h264`/`hevc`), `storage` (`file`/`ram`), `audio` (see below), `cursor` (`true`/`false`, default `true`) | Plan (including the audio plan), encoder, accepted settings |

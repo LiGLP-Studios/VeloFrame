@@ -7,7 +7,7 @@
 - **One pipeline, swappable platforms.** The flow lives platform-independently in `core`. The platform crates only implement two interfaces:
   - `ScreenSource`: delivers an image of a desktop region (Desktop Duplication, later Windows Graphics Capture, ScreenCaptureKit, PipeWire).
   - `Desktop`: foreground window, mouse cursor, clipboard, timestamp.
-- **Stay warm.** `warm_up()` opens capture up front (`veloframe.exe` does this on start), capture sources keep it open, buffers are reused.
+- **Stay warm.** `warm_up()` opens capture up front (`veloframe.exe` does this 500 ms after start, unless the clip buffer is already running), capture sources keep it open, buffers are reused.
 - **Everything is measured.** Every answer contains per-step timings (`captureMs`, `encodeMs`, `writeMs`, `totalMs`, `clipboardMs`) and which source delivered the image. `bench/` measures encoders and the engine reproducibly.
 
 ## Screenshot flow

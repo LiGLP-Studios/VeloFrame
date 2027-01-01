@@ -7,7 +7,7 @@ use veloframe_core::{BufferRequest, BufferStatus, ClipResult, Result, SaveClipRe
 #[cfg(windows)]
 mod imp {
     use super::*;
-    use veloframe_core::{Error, ScreenSource, ScreenshotPipeline};
+    use veloframe_core::{Error, ScreenshotPipeline};
     use veloframe_win::{DesktopDuplication, Recorder, WinDesktop};
 
     pub struct Platform {
@@ -61,9 +61,7 @@ mod imp {
                 // werden erst beim Screenshot geöffnet: Jede offene Aufnahme kostet ein Direct3D-Gerät
                 // (6–8 MB), solange der Puffer läuft, zählt der Arbeitsspeicher.
                 Ok(recorder) => source.set_tap(Some(recorder.tap())),
-                Err(_) => {
-                    let _ = source.warm_up();
-                }
+                Err(_) => source.set_tap(None),
             }
             let recorder = started?;
             let status = recorder.status();
@@ -101,9 +99,7 @@ mod imp {
             if let Some(recorder) = self.recorder.take() {
                 recorder.stop();
             }
-            let source = self.screenshots.source_mut();
-            source.set_tap(None);
-            let _ = source.warm_up();
+            self.screenshots.source_mut().set_tap(None);
         }
 
         pub fn warm_up(&mut self) -> Result<usize> {

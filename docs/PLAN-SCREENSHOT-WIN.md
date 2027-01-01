@@ -77,7 +77,7 @@ Measured (release, 1920×1080, capture warm): PNG 29 ms, JPEG 47 ms total, captu
 **Done when:** VeloFrame can do everything the ClipHub helper can do today (same commands, same results). This is the first milestone: ClipHub can switch over.
 
 ### Intermediate step: Speed ✅ done
-- **Pre-warming:** `warm_up()` / command `warm-up` opens all screens up front; `veloframe.exe` does this right after start. The first screenshot is as fast as any other (287 ms before, now about 20–30 ms).
+- **Pre-warming:** `warm_up()` / command `warm-up` opens all screens up front; `veloframe.exe` does this shortly after start, once no request has arrived for 500 ms. The first screenshot is as fast as any other (287 ms before, now about 20–30 ms).
 - **Custom encoders on all cores** (`core/src/codec`): PNG with a custom DEFLATE (strips with sync flush, own Huffman code per strip, AVX2 filters), JPEG with restart markers. The results are ordinary files; JPEG decodes pixel-identical to a single pass, PNG is verified lossless.
 - **The game comes first:** The encoder helpers run at lower priority and only use CPU time that is currently free.
 - **Benchmark tool** `bench/` (`veloframe-bench encode …` / `capture`).
