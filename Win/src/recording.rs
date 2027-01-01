@@ -25,11 +25,11 @@ use veloframe_core::{Desktop, Error, Result};
 const PULL: Duration = Duration::from_millis(500);
 
 /// Ab wie vielen Sekunden der erste Sicherungspunkt kommt; danach alle 30 s, bei langen Aufnahmen alle
-/// 10 % der Länge.
+/// 10 % der Länge, höchstens aber alle 2 Minuten: Mehr geht bei einem Absturz nie verloren.
 const FIRST_CHECKPOINT: f64 = 5.0;
 
 fn next_checkpoint(seconds: f64) -> f64 {
-    (seconds + 30.0).max(seconds * 1.1)
+    (seconds * 1.1).clamp(seconds + 30.0, seconds + 120.0)
 }
 
 pub struct Recording {
@@ -242,4 +242,19 @@ impl Recording {
 /// Rettet unterbrochene Aufnahmen in `folder` (siehe `growing::recover`).
 pub fn recover(folder: &Path) -> Vec<String> {
     veloframe_core::growing::recover(folder).iter().map(|p| p.to_string_lossy().into_owned()).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_crash_never_costs_more_than_two_minutes() {
+        assert_eq!(next_checkpoint(5.0), 35.0);
+        assert_eq!(next_checkpoint(600.0), 660.0);
+        for hour in 1..=12 {
+            let seconds = hour as f64 * 3600.0;
+            assert_eq!(next_checkpoint(seconds), seconds + 120.0);
+        }
+    }
 }
