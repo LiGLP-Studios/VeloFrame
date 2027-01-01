@@ -29,6 +29,7 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 use veloframe_core::audio::{AudioSetRequest, AudioStatus, aac_lc_config, clip_range};
 use veloframe_core::clip::{self, BufferRequest, BufferStatus, ClipResult, ClipStart, CursorSetRequest, EncoderPlan, RecordRequest, RecordingResult, RecordingStatus, SaveClipRequest, Storage, VideoCodec};
+use veloframe_core::growing::{PART, publish};
 use veloframe_core::mp4::{AudioTrack, Packet, PacketInfo, TICKS_PER_SECOND, VideoTrack, write_mp4};
 use veloframe_core::replay::{FileStore, RamStore, ReplayBuffer, Store};
 use veloframe_core::screenshot::create_unique_file;
@@ -796,7 +797,9 @@ impl Recorder {
                 .collect(),
             None => Vec::new(),
         };
-        let (path, file) = create_unique_file(&request.folder, "Clip", &desktop.timestamp(), "mp4")?;
+        // Erst fertig bekommt der Clip seinen Namen: Nach einem Absturz liegt so keine kaputte MP4 im
+        // Ordner, und Cloud-Programme laden nichts Halbes hoch.
+        let (part, file) = create_unique_file(&request.folder, "Clip", &desktop.timestamp(), PART)?;
         let written = (|| -> std::io::Result<veloframe_core::mp4::Mp4Info> {
             let mut out = BufWriter::with_capacity(1 << 20, file);
             // Eigene Sample-Beschreibung für den neuen Anfang nur, wenn seine Parametersätze abweichen.
@@ -826,14 +829,15 @@ impl Recorder {
         let info = match (written, still_valid) {
             (Ok(info), true) => info,
             (Ok(_), false) => {
-                let _ = std::fs::remove_file(&path);
+                let _ = std::fs::remove_file(&part);
                 return Err(Error::Save("Der Puffer wurde während des Speicherns überschrieben. Bitte erneut versuchen.".into()));
             }
             (Err(e), _) => {
-                let _ = std::fs::remove_file(&path);
+                let _ = std::fs::remove_file(&part);
                 return Err(Error::Save(format!("Clip konnte nicht gespeichert werden: {e}")));
             }
         };
+        let path = publish(&part).map_err(|e| Error::Save(format!("Clip liegt noch als {} vor: {e}", part.display())))?;
         Ok(ClipResult {
             path: path.to_string_lossy().into_owned(),
             bytes: info.bytes,
