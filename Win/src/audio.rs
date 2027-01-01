@@ -408,6 +408,7 @@ fn run(plan: &AudioPlan, clock: &Clock, stop: &AtomicBool, wake: &Arc<Event>, sh
     let mut mix = vec![0.0f32; FRAME_SAMPLES as usize * CHANNELS];
     let mut last_status = Instant::now();
     let mut error: Option<String> = None;
+    let mut error_at: Option<Instant> = None;
 
     while !stop.load(Ordering::Relaxed) {
         let mut handles = vec![wake.0];
@@ -509,8 +510,13 @@ fn run(plan: &AudioPlan, clock: &Clock, stop: &AtomicBool, wake: &Arc<Event>, sh
                     s.status.ram_bytes = s.buffers.iter().map(AudioBuffer::ram_bytes).sum::<u64>() + (sources.len() * SOURCE_FRAMES * CHANNELS * 4) as u64;
                     s.status.sources = sources.iter_mut().map(|src| src.status(controls)).collect();
                     s.status.video_lag_ms = clock.lag.load(Ordering::Relaxed) as f64 / 1e4;
+                    // Wie beim Bild: Ein Fehler verschwindet, sobald er eine Weile nicht mehr auftrat.
                     if error.is_some() {
                         s.status.error = error.take();
+                        error_at = Some(now);
+                    } else if error_at.is_some_and(|at| now - at >= crate::record::ERROR_HOLD) {
+                        s.status.error = None;
+                        error_at = None;
                     }
                 }
             }

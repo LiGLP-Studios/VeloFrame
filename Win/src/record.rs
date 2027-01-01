@@ -87,7 +87,7 @@ const SMART_START_BUDGET: Duration = Duration::from_millis(1000);
 
 /// So lange bleibt ein Fehler im Status stehen, nachdem er zuletzt auftrat. Kurze Störungen (UAC,
 /// Vollbildwechsel) sieht die Anwendung so noch, ein behobener Fehler verschwindet danach wieder.
-const ERROR_HOLD: Duration = Duration::from_secs(5);
+pub(crate) const ERROR_HOLD: Duration = Duration::from_secs(5);
 
 impl Shared {
     /// Fehler der Aufnahme-Schleife seit der letzten Meldung (oder keiner): neuen setzen, einen alten
