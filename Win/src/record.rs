@@ -395,7 +395,9 @@ fn run(
         let step_start = Instant::now();
         let step = (|| -> Result<()> {
             let t = Instant::now();
-            p.grabber.grab()?;
+            // Aufnahme verloren (UAC, gesperrter Bildschirm): Der Fehler wird gemeldet, das letzte Bild
+            // läuft weiter. Sonst fehlten dem Clip alle Bilder dieser Zeit.
+            let lost = p.grabber.grab().map_err(|e| error = Some(e.to_string())).is_err();
             slow.grab = slow.grab.max(t.elapsed());
             if p.grabber.fresh {
                 // Wie alt das Bild beim Abholen ist (sein Zeitstempel minus Anzeigezeit). Gleitend
@@ -416,21 +418,24 @@ fn run(
             if p.grabber.latest.is_some() && ((p.grabber.width, p.grabber.height) != p.converter.input_size || p.grabber.rotation != p.converter.rotation) {
                 p.converter = Converter::new(&p.gpu, (p.grabber.width, p.grabber.height), p.grabber.rotation, (plan.width, plan.height), plan.fps)?;
             }
-            // Screenshot-Wünsche bedienen, bevor das Bild weiterläuft.
+            // Screenshot-Wünsche bedienen, bevor das Bild weiterläuft. Ist die Aufnahme verloren, warten
+            // sie auf ein aktuelles Bild, statt das alte zu bekommen.
             let desktop = p.grabber.rotation.image_size(p.grabber.width as usize, p.grabber.height as usize);
-            while let Ok(request) = frames.try_recv() {
-                let FrameRequest { region, mut image, reply } = request;
-                let answer = match (&p.grabber.latest, region.intersect(&screen)) {
-                    (Some(_), Some(_)) if desktop != (screen.width as usize, screen.height as usize) => {
-                        Err(Error::CaptureLost("Der Bildschirm hat seine Größe geändert.".into()))
-                    }
-                    (Some(latest), Some(part)) => {
-                        read_region(&p.gpu.device, &p.gpu.context, latest, part.relative_to(&screen), desktop, p.grabber.rotation, &mut image).map(|()| image)
-                    }
-                    (None, _) => Err(Error::Capture("Der Clip-Puffer hat noch kein Bild.".into())),
-                    (_, None) => Err(Error::NoScreen("Der Bereich liegt nicht auf dem aufgenommenen Bildschirm.".into())),
-                };
-                let _ = reply.send(answer);
+            if !lost {
+                while let Ok(request) = frames.try_recv() {
+                    let FrameRequest { region, mut image, reply } = request;
+                    let answer = match (&p.grabber.latest, region.intersect(&screen)) {
+                        (Some(_), Some(_)) if desktop != (screen.width as usize, screen.height as usize) => {
+                            Err(Error::CaptureLost("Der Bildschirm hat seine Größe geändert.".into()))
+                        }
+                        (Some(latest), Some(part)) => {
+                            read_region(&p.gpu.device, &p.gpu.context, latest, part.relative_to(&screen), desktop, p.grabber.rotation, &mut image).map(|()| image)
+                        }
+                        (None, _) => Err(Error::Capture("Der Clip-Puffer hat noch kein Bild.".into())),
+                        (_, None) => Err(Error::NoScreen("Der Bereich liegt nicht auf dem aufgenommenen Bildschirm.".into())),
+                    };
+                    let _ = reply.send(answer);
+                }
             }
             let Some(latest) = p.grabber.latest.clone() else { return Ok(()) };
             // Pünktlich umrechnen und einreihen; abgeholt wird, sobald der Encoder bereit ist.
