@@ -237,7 +237,9 @@ const VT_BLOB: u16 = 65;
 /// Öffnet den Ton eines Prozessbaums (`include`) oder alles außer ihm.
 fn process_loopback_client(pid: u32, include: bool) -> Result<IAudioClient> {
     let failed = audio_error("Ton eines Programms");
-    let params = AUDIOCLIENT_ACTIVATION_PARAMS {
+    // Auf dem Heap: Antwortet Windows nicht rechtzeitig, läuft die Anfrage nach dem Ende dieser Funktion
+    // weiter und liest diese Werte noch.
+    let params = Box::new(AUDIOCLIENT_ACTIVATION_PARAMS {
         ActivationType: AUDIOCLIENT_ACTIVATION_TYPE_PROCESS_LOOPBACK,
         Anonymous: AUDIOCLIENT_ACTIVATION_PARAMS_0 {
             ProcessLoopbackParams: AUDIOCLIENT_PROCESS_LOOPBACK_PARAMS {
@@ -245,21 +247,22 @@ fn process_loopback_client(pid: u32, include: bool) -> Result<IAudioClient> {
                 ProcessLoopbackMode: if include { PROCESS_LOOPBACK_MODE_INCLUDE_TARGET_PROCESS_TREE } else { PROCESS_LOOPBACK_MODE_EXCLUDE_TARGET_PROCESS_TREE },
             },
         },
-    };
-    let blob = BlobVariant {
+    });
+    let blob = Box::new(BlobVariant {
         vt: VT_BLOB,
         reserved: [0; 3],
         size: std::mem::size_of::<AUDIOCLIENT_ACTIVATION_PARAMS>() as u32,
-        data: &params as *const _ as *const u8,
-    };
+        data: &*params as *const _ as *const u8,
+    });
     let done = Arc::new(Event::new()?);
     let handler: IActivateAudioInterfaceCompletionHandler = ActivationDone(done.clone()).into();
     unsafe {
-        // SAFETY: `BlobVariant` hat das Speicherlayout eines PROPVARIANT mit VT_BLOB; `params` lebt
-        // bis zum Ende der Aktivierung (wir warten unten darauf).
-        let operation = ActivateAudioInterfaceAsync(VIRTUAL_AUDIO_DEVICE_PROCESS_LOOPBACK, &IAudioClient::IID, Some(&blob as *const _ as *const PROPVARIANT), &handler)
+        // SAFETY: `BlobVariant` hat das Speicherlayout eines PROPVARIANT mit VT_BLOB; beide
+        // leben bis zum Ende der Aktivierung (wir warten unten darauf, sonst bleiben sie für immer).
+        let operation = ActivateAudioInterfaceAsync(VIRTUAL_AUDIO_DEVICE_PROCESS_LOOPBACK, &IAudioClient::IID, Some(&*blob as *const _ as *const PROPVARIANT), &handler)
             .map_err(&failed)?;
         if WaitForSingleObject(done.0, 5_000) != WAIT_OBJECT_0 {
+            std::mem::forget((params, blob));
             return Err(Error::Capture("Ton eines Programms: Windows antwortet nicht.".into()));
         }
         let mut result = HRESULT(0);
