@@ -312,6 +312,7 @@ name = "veloframe-win"
 version = "1.2.0"
 dependencies = [
  "serde",
+ "serde_json",
  "veloframe-core",
  "windows",
  "windows-core",

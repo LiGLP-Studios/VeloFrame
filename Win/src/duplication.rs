@@ -14,7 +14,8 @@ use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_MODE_ROTATION_ROTATE90, DXGI_MODE_ROTATION_ROTATE180, DXGI_MODE_ROTATION_ROTATE270,
 };
 use windows::Win32::Graphics::Dxgi::{
-    CreateDXGIFactory1, DXGI_ERROR_ACCESS_LOST, DXGI_ERROR_WAIT_TIMEOUT, DXGI_OUTDUPL_FRAME_INFO, IDXGIAdapter,
+    CreateDXGIFactory1, DXGI_ERROR_ACCESS_LOST, DXGI_ERROR_DEVICE_HUNG, DXGI_ERROR_DEVICE_REMOVED, DXGI_ERROR_DEVICE_RESET,
+    DXGI_ERROR_DRIVER_INTERNAL_ERROR, DXGI_ERROR_INVALID_CALL, DXGI_ERROR_WAIT_TIMEOUT, DXGI_OUTDUPL_FRAME_INFO, IDXGIAdapter,
     IDXGIFactory1, IDXGIOutput1, IDXGIOutput5, IDXGIOutputDuplication, IDXGIResource,
 };
 use windows::core::Interface;
@@ -23,9 +24,16 @@ pub(crate) fn to_rect(r: RECT) -> Rect {
     Rect::new(r.left, r.top, r.right - r.left, r.bottom - r.top)
 }
 
-/// Windows-Fehler einordnen: `ACCESS_LOST` heißt, die Aufnahme muss neu geöffnet werden.
+/// Ob das Direct3D-Gerät hinter diesem Fehler endgültig verloren ist (Treiber abgestürzt, aktualisiert
+/// oder neu gestartet).
+pub(crate) fn device_gone(code: windows::core::HRESULT) -> bool {
+    matches!(code, DXGI_ERROR_DEVICE_REMOVED | DXGI_ERROR_DEVICE_HUNG | DXGI_ERROR_DEVICE_RESET | DXGI_ERROR_DRIVER_INTERNAL_ERROR)
+}
+
+/// Windows-Fehler einordnen: Nach verlorenem Zugriff oder Gerät muss die Aufnahme neu geöffnet werden
+/// (das legt auch ein neues Gerät an).
 fn classify(error: windows::core::Error) -> Error {
-    if error.code() == DXGI_ERROR_ACCESS_LOST {
+    if matches!(error.code(), DXGI_ERROR_ACCESS_LOST | DXGI_ERROR_INVALID_CALL) || device_gone(error.code()) {
         Error::CaptureLost(error.to_string())
     } else {
         Error::Capture(format!("Desktop Duplication: {error}"))
@@ -197,6 +205,9 @@ impl Output {
 pub trait FrameTap: Send {
     fn screen(&self) -> Rect;
     fn grab(&self, region: Rect, out: &mut RgbImage) -> Result<()>;
+    /// Ob die Aufnahme dahinter von selbst geendet hat (Treiber-Reset) und den Bildschirm wieder
+    /// freigibt. Steht nach einem gescheiterten `grab` fest.
+    fn ended(&self) -> bool;
 }
 
 /// Aufnahmequelle über Desktop Duplication. Hält pro Bildschirm eine offene Aufnahme.
@@ -272,8 +283,12 @@ impl ScreenSource for DesktopDuplication {
             let screen = tap.screen();
             if let Some(region) = target.intersect(&screen) {
                 if region.area() * 2 >= target.area() {
-                    tap.grab(region, out)?;
-                    return Ok(Captured { region, warm: true, source: "clip-buffer" });
+                    match tap.grab(region, out) {
+                        Ok(()) => return Ok(Captured { region, warm: true, source: "clip-buffer" }),
+                        // Der Puffer lebt nicht mehr: Der Bildschirm ist frei, also selbst öffnen.
+                        Err(_) if tap.ended() => self.tap = None,
+                        Err(error) => return Err(error),
+                    }
                 }
             }
         }
@@ -300,6 +315,9 @@ impl ScreenSource for DesktopDuplication {
     /// Abholen des neuesten Bildes. Ein Bildschirm, der sich nicht öffnen lässt, wird übersprungen;
     /// ein späterer Screenshot versucht es dann erneut und meldet den Fehler.
     fn warm_up(&mut self) -> Result<usize> {
+        if self.tap.as_ref().is_some_and(|t| t.ended()) {
+            self.tap = None;
+        }
         let tapped = self.tap.as_ref().map(|t| t.screen());
         for (adapter, output, rect) in list_outputs()? {
             if self.open.iter().any(|o| o.rect == rect) || Some(rect) == tapped {
@@ -312,5 +330,18 @@ impl ScreenSource for DesktopDuplication {
             }
         }
         Ok(self.open.len() + tapped.is_some() as usize)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_lost_device_is_opened_again_like_lost_access() {
+        let lost = |code: windows::core::HRESULT| matches!(classify(code.into()), Error::CaptureLost(_));
+        assert!(lost(DXGI_ERROR_ACCESS_LOST) && lost(DXGI_ERROR_DEVICE_REMOVED) && lost(DXGI_ERROR_DEVICE_RESET) && lost(DXGI_ERROR_DEVICE_HUNG));
+        assert!(!lost(windows::Win32::Foundation::E_OUTOFMEMORY));
+        assert!(!device_gone(DXGI_ERROR_ACCESS_LOST));
     }
 }

@@ -51,6 +51,8 @@ struct FrameRequest {
 pub struct RecorderTap {
     screen: Rect,
     requests: mpsc::Sender<FrameRequest>,
+    /// Der Aufnahme-Thread ist zu Ende (er nimmt keine Wünsche mehr an).
+    ended: AtomicBool,
 }
 
 impl FrameTap for RecorderTap {
@@ -61,11 +63,20 @@ impl FrameTap for RecorderTap {
     fn grab(&self, region: Rect, out: &mut RgbImage) -> Result<()> {
         let (reply, answer) = mpsc::channel();
         let image = std::mem::take(out);
-        self.requests
-            .send(FrameRequest { region, image, reply })
-            .map_err(|_| Error::Capture("Der Clip-Puffer läuft nicht mehr.".into()))?;
-        *out = answer.recv_timeout(Duration::from_secs(2)).map_err(|_| Error::Capture("Der Clip-Puffer hat kein Bild geliefert.".into()))??;
+        let gone = || {
+            self.ended.store(true, Ordering::Relaxed);
+            Error::Capture("Der Clip-Puffer läuft nicht mehr.".into())
+        };
+        self.requests.send(FrameRequest { region, image, reply }).map_err(|_| gone())?;
+        *out = answer.recv_timeout(Duration::from_secs(2)).map_err(|e| match e {
+            mpsc::RecvTimeoutError::Disconnected => gone(),
+            mpsc::RecvTimeoutError::Timeout => Error::Capture("Der Clip-Puffer hat kein Bild geliefert.".into()),
+        })??;
         Ok(())
+    }
+
+    fn ended(&self) -> bool {
+        self.ended.load(Ordering::Relaxed)
     }
 }
 
@@ -74,6 +85,8 @@ pub(crate) struct Shared {
     status: BufferStatus,
     /// Wann `status.error` zuletzt gesetzt wurde.
     error_at: Option<Instant>,
+    /// Das Grafikgerät ist verloren: Die Aufnahme ist zu Ende, der Puffer bleibt speicherbar.
+    device_lost: bool,
 }
 
 /// So lange bleiben GPU-Gerät und Encoder für den bildgenauen Clip-Anfang nach einem Clip bereit.
@@ -189,7 +202,10 @@ pub(crate) fn read_region(
     rotation: Rotation,
     out: &mut RgbImage,
 ) -> Result<()> {
-    let failed = |e: windows::core::Error| Error::Capture(format!("Bild aus dem Clip-Puffer: {e}"));
+    let failed = |e: windows::core::Error| {
+        let message = format!("Bild lesen: {e}");
+        if crate::duplication::device_gone(e.code()) { Error::CaptureLost(message) } else { Error::Capture(message) }
+    };
     let source = image_box(region, screen, rotation);
     let (width, height) = (region.width as usize, region.height as usize);
     let strips = rotation == Rotation::Identity;
@@ -473,6 +489,21 @@ fn run(
         if let Err(e) = step {
             error = Some(e.to_string());
         }
+        #[cfg(test)]
+        if p.gpu.lost().is_some() {
+            error = Some("Test".into());
+        }
+        // Grafiktreiber abgestürzt oder aktualisiert: Gerät, Encoder und Texturen sind endgültig tot.
+        // Der Thread endet, `running` wird false, und die Anwendung startet den Puffer neu. Was er
+        // schon enthält, bleibt bis dahin speicherbar.
+        if error.is_some() {
+            if let Some(reason) = p.gpu.lost() {
+                let mut guard = shared.lock().unwrap();
+                guard.status.error = Some(format!("Grafiktreiber neu gestartet, die Aufnahme ist beendet ({reason}). Der Clip-Puffer muss neu starten."));
+                guard.device_lost = true;
+                break;
+            }
+        }
         if step_start.elapsed() > period {
             slow.over += 1;
         }
@@ -546,6 +577,8 @@ fn run(
     drop(converter);
     drop(grabber);
     drop(gpu);
+    // Erst jetzt: Wartende Screenshots öffnen den Bildschirm danach selbst, er muss dafür frei sein.
+    drop(frames);
     drop(_mmcss);
     drop(_timer);
 }
@@ -557,7 +590,7 @@ impl Recorder {
         let lag = Arc::new(AtomicI64::new(TICKS_PER_SECOND / (2 * request.fps.max(1) as i64)));
         let stop = Arc::new(AtomicBool::new(false));
         let cursor = Arc::new(AtomicBool::new(request.cursor));
-        let shared = Arc::new(Mutex::new(Shared { buffer: None, status: BufferStatus::default(), error_at: None }));
+        let shared = Arc::new(Mutex::new(Shared { buffer: None, status: BufferStatus::default(), error_at: None, device_lost: false }));
         let (ready_tx, ready_rx) = mpsc::channel::<Result<(EncoderPlan, Rect, u64)>>();
         let (frames_tx, frames_rx) = mpsc::channel::<FrameRequest>();
         let request = request.clone();
@@ -629,12 +662,15 @@ impl Recorder {
 
     /// Zugang für Screenshots aus dem laufenden Bild (für `DesktopDuplication::set_tap`).
     pub fn tap(&self) -> Box<dyn FrameTap> {
-        Box::new(RecorderTap { screen: self.screen, requests: self.frames.clone() })
+        Box::new(RecorderTap { screen: self.screen, requests: self.frames.clone(), ended: AtomicBool::new(false) })
     }
 
     pub fn status(&self) -> BufferStatus {
-        let mut status = self.shared.lock().unwrap().status.clone();
-        status.running = self.thread.as_ref().is_some_and(|t| !t.is_finished());
+        let (mut status, device_lost) = {
+            let shared = self.shared.lock().unwrap();
+            (shared.status.clone(), shared.device_lost)
+        };
+        status.running = !device_lost && self.thread.as_ref().is_some_and(|t| !t.is_finished());
         status.cursor = self.cursor.load(Ordering::Relaxed);
         status.audio = match (&self.audio, &self.audio_error) {
             (Some(audio), _) => Some(audio.status()),
@@ -681,6 +717,10 @@ impl Recorder {
                     *used = Instant::now();
                     lead
                 })();
+                // Nach einem Treiber-Reset ist auch dieses Gerät tot: Der nächste Clip nimmt ein neues.
+                if lead.is_err() && smart.as_ref().is_some_and(|(s, _)| s.device_lost()) {
+                    *smart = None;
+                }
                 // Der Puffer wurde inzwischen beendet und konnte hier nicht aufräumen.
                 if stop.load(Ordering::Relaxed) {
                     *smart = None;
@@ -866,6 +906,9 @@ impl Recorder {
         if recording.is_some() {
             return Err(Error::InvalidRequest("Es läuft schon eine Aufnahme.".into()));
         }
+        if self.shared.lock().unwrap().device_lost {
+            return Err(Error::Capture("Der Grafiktreiber wurde neu gestartet. Der Clip-Puffer muss neu starten.".into()));
+        }
         let audio = self.audio.as_ref().map(|a| (a.reader(), a.plan.clone()));
         let started = Recording::start(request, &self.plan, &self.shared, audio, desktop)?;
         let status = started.status();
@@ -912,7 +955,7 @@ mod tests {
 
     #[test]
     fn errors_disappear_some_seconds_after_the_last_one() {
-        let mut shared = Shared { buffer: None, status: BufferStatus::default(), error_at: None };
+        let mut shared = Shared { buffer: None, status: BufferStatus::default(), error_at: None, device_lost: false };
         let t = Instant::now();
         let s = Duration::from_secs;
         shared.report_error(Some("Zugriff verweigert".into()), t);
@@ -925,6 +968,62 @@ mod tests {
         shared.report_error(None, t + s(9));
         assert_eq!(shared.status.error, None);
         assert_eq!(shared.error_at, None);
+    }
+
+    /// Treiber-Reset, vorgespielt (ein echter ließe den ganzen Bildschirm flackern): Die Aufnahme endet
+    /// gemeldet, der Clip von vorher geht, Screenshots auch, und ein neuer Puffer nimmt wieder auf.
+    /// `cargo test -p veloframe-win --release -- --ignored driver_reset --nocapture`
+    #[test]
+    #[ignore]
+    fn driver_reset() {
+        use crate::video::FAKE_LOSS;
+        use veloframe_core::ScreenSource;
+        crate::init_process();
+        let folder = std::env::temp_dir().join(format!("veloframe-reset-{}", std::process::id()));
+        std::fs::create_dir_all(&folder).unwrap();
+        let request: BufferRequest = serde_json::from_str(r#"{"seconds":5,"screen":{"x":0,"y":0,"width":1920,"height":1080}}"#).unwrap();
+        let clip: SaveClipRequest = serde_json::from_value(serde_json::json!({ "folder": folder, "seconds": 3 })).unwrap();
+        let record: RecordRequest = serde_json::from_value(serde_json::json!({ "folder": folder })).unwrap();
+        let recorder = Recorder::start(&request).unwrap();
+        let mut screenshots = crate::DesktopDuplication::new();
+        screenshots.set_tap(Some(recorder.tap()));
+        std::thread::sleep(Duration::from_secs(4));
+        recorder.start_recording(&record, &crate::WinDesktop).unwrap();
+        std::thread::sleep(Duration::from_secs(1));
+        let area = Rect::new(0, 0, 400, 300);
+        let mut image = RgbImage::default();
+        assert_eq!(screenshots.capture(area, &mut image).unwrap().source, "clip-buffer");
+
+        FAKE_LOSS.store(true, Ordering::Relaxed);
+        let lost = Instant::now();
+        while recorder.status().running {
+            assert!(lost.elapsed() < Duration::from_secs(1), "meldet das Ende nicht");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        println!("Ende gemeldet nach {:.0} ms: {:?}", lost.elapsed().as_secs_f64() * 1e3, recorder.status().error);
+        let shot = screenshots.capture(area, &mut image).unwrap();
+        println!("Screenshot nach {:.0} ms aus {}", lost.elapsed().as_secs_f64() * 1e3, shot.source);
+        assert_eq!((shot.source, image.width, image.height), ("desktop-duplication", 400, 300));
+        FAKE_LOSS.store(false, Ordering::Relaxed);
+        let old = recorder.save(&clip, &crate::WinDesktop).unwrap();
+        println!("Clip von vorher: {:.2} s, {} Bilder", old.duration_seconds, old.frames);
+        assert!(old.duration_seconds > 2.9);
+        let recording = recorder.stop_recording().unwrap();
+        println!("Aufnahme bis zum Reset: {:.2} s", recording.duration_seconds);
+        assert!(recording.duration_seconds > 0.5);
+        assert!(recorder.start_recording(&record, &crate::WinDesktop).is_err());
+
+        screenshots.release_all();
+        let t = Instant::now();
+        recorder.stop();
+        let recorder = Recorder::start(&request).unwrap();
+        println!("Neu gestartet in {:.0} ms", t.elapsed().as_secs_f64() * 1e3);
+        std::thread::sleep(Duration::from_secs(4));
+        let status = recorder.status();
+        assert!(status.running && status.error.is_none() && status.frames_encoded > 100, "{status:?}");
+        assert!(recorder.save(&clip, &crate::WinDesktop).unwrap().duration_seconds > 2.9);
+        recorder.stop();
+        let _ = std::fs::remove_dir_all(&folder);
     }
 
     #[test]

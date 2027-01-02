@@ -111,7 +111,21 @@ impl Gpu {
         }
         Ok(Self { device, context, luid })
     }
+
+    /// Warum das Gerät endgültig verloren ist (Grafiktreiber abgestürzt, aktualisiert oder neu
+    /// gestartet). `None`, solange es lebt. Danach hilft nur ein neues Gerät.
+    pub fn lost(&self) -> Option<String> {
+        #[cfg(test)]
+        if FAKE_LOSS.load(std::sync::atomic::Ordering::Relaxed) {
+            return Some("Test".into());
+        }
+        unsafe { self.device.GetDeviceRemovedReason() }.err().map(|e| e.to_string())
+    }
 }
+
+/// Spielt in Tests einen Treiber-Reset vor.
+#[cfg(test)]
+pub(crate) static FAKE_LOSS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// Mauszeiger, wie Desktop Duplication ihn meldet: Position bei jeder Bewegung, Form nur bei Änderung.
 #[derive(Default)]

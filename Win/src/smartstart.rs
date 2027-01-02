@@ -254,6 +254,11 @@ impl SmartStart {
         Self { encoder: None, gpu, plan }
     }
 
+    /// Ob das GPU-Gerät verloren ist (Treiber-Reset).
+    pub fn device_lost(&self) -> bool {
+        self.gpu.lost().is_some()
+    }
+
     /// Kodiert die Bilder mit Anzeigezeit in `start..end` neu. `gop`: die Pakete vom Keyframe vor
     /// `start` bis vor den nächsten Keyframe (Dekodierreihenfolge), `sets`: ihre Parametersätze.
     pub fn reencode(&mut self, sets: &ParameterSets, gop: &[(Vec<u8>, PacketInfo)], start: i64, end: i64) -> Result<Lead> {
