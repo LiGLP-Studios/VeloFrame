@@ -352,6 +352,16 @@ fn reencode(
     decoder.finish(&mut on_frame)?;
     drop(decoder);
     let expected = submitted;
+    // Erst abholen, was fertig ist: Wartet noch eine Ausgabe, blockiert das Leeren beim NVIDIA-Encoder
+    // manchmal gut 5 s. B-Bilder gibt er erst beim Leeren her: Kommt 30 ms nichts mehr, geht es weiter.
+    let (mut seen, mut quiet) = (packets.len(), Instant::now());
+    while packets.len() < expected && quiet.elapsed() < Duration::from_millis(30) {
+        std::thread::sleep(Duration::from_micros(300));
+        collect(encoder, &mut packets, &mut header)?;
+        if packets.len() > seen {
+            (seen, quiet) = (packets.len(), Instant::now());
+        }
+    }
     encoder
         .finish(|data, info, sets| {
             if header.is_none() {
@@ -374,4 +384,82 @@ fn reencode(
         return Err(Error::Save("Bildgenauer Anfang: Das erste Bild ist kein Keyframe.".into()));
     }
     Ok(Lead { packets, sets })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    /// Kodiert Bilder mit Rauschen. `stop`: so lange, im Takt einer Aufnahme (60 Bilder/s).
+    fn encode(gpu: &Gpu, plan: &EncoderPlan, frames: usize, stop: Option<&AtomicBool>) -> Vec<(Vec<u8>, PacketInfo)> {
+        let (w, h) = (plan.width as usize, plan.height as usize);
+        let mut encoder = HardwareEncoder::create(&gpu.device, gpu.luid, plan).unwrap();
+        let (mut image, mut noise, mut packets) = (vec![128u8; w * h * 3 / 2], 88172645463325252u64, Vec::new());
+        for i in 0..frames {
+            if stop.is_some_and(|s| s.load(Ordering::Relaxed)) {
+                break;
+            }
+            for byte in &mut image[..w * 300] {
+                noise ^= noise << 13;
+                noise ^= noise >> 7;
+                noise ^= noise << 17;
+                *byte = noise as u8;
+            }
+            let (sample, texture, slice) = loop {
+                encoder.poll(|data, info, _| if stop.is_none() { packets.push((data.to_vec(), info)) }).unwrap();
+                if encoder.wants_input() {
+                    if let Some(frame) = encoder.free_frame().unwrap() {
+                        break frame;
+                    }
+                }
+                std::thread::sleep(Duration::from_millis(1));
+            };
+            unsafe { gpu.context.UpdateSubresource(&texture, slice, None, image.as_ptr().cast(), w as u32, (w * h) as u32) };
+            encoder.submit(&sample, i as i64 * 166_667, 166_667).unwrap();
+            if stop.is_some() {
+                std::thread::sleep(Duration::from_millis(14));
+            }
+        }
+        packets
+    }
+
+    /// Hardware-Test, läuft auch bei ausgeschaltetem Bildschirm: Viele Clip-Anfänge neben einer
+    /// laufenden Aufnahme, keiner darf hängen. Modus über `MODUS` (Standard: long), Runden über `RUNDEN`.
+    #[test]
+    #[ignore]
+    fn reencoding_never_hangs() {
+        crate::init_process();
+        let var = |name: &str, default: &str| std::env::var(name).unwrap_or(default.into());
+        let (mode, rounds) = (var("MODUS", "long"), var("RUNDEN", "150").parse::<usize>().unwrap());
+        let (adapter, _, _) = crate::video::find_output(veloframe_core::Rect::new(0, 0, 1920, 1080)).unwrap();
+        let request = format!(r#"{{"seconds":30,"mode":"{mode}","codec":"h264","screen":{{"x":0,"y":0,"width":1920,"height":1080}}}}"#);
+        let mut plan = veloframe_core::clip::plan(&serde_json::from_str(&request).unwrap(), true).unwrap();
+        (plan.width, plan.height) = (1920, 1080);
+        let packets = encode(&Gpu::new(&adapter).unwrap(), &plan, 260, None);
+        let sets = ParameterSets::from_packet(plan.codec, &packets[0].0);
+        let next_key = packets.iter().skip(1).position(|p| p.1.key).unwrap() + 1;
+        let gop = &packets[..next_key];
+        let end = gop.iter().map(|p| p.1.pts).max().unwrap() + 166_667;
+
+        let stop = AtomicBool::new(false);
+        let mut times: Vec<u128> = Vec::new();
+        std::thread::scope(|scope| {
+            scope.spawn(|| encode(&Gpu::new(&adapter).unwrap(), &plan, usize::MAX, Some(&stop)));
+            let mut smart = SmartStart::new(Gpu::new(&adapter).unwrap(), &plan);
+            for _ in 0..rounds {
+                let t = Instant::now();
+                let result = smart.reencode(&sets, gop, 10 * 166_667, end).map(|lead| lead.packets.len());
+                times.push(t.elapsed().as_millis());
+                if result.is_err() {
+                    println!("Runde {}: {result:?}", times.len());
+                }
+            }
+            stop.store(true, Ordering::Relaxed);
+        });
+        let hangs = times.iter().filter(|&&ms| ms > 1500).count();
+        times.sort();
+        println!("{mode}: {rounds} Runden, Median {} ms, längste {} ms, Hänger {hangs}", times[rounds / 2], times[rounds - 1]);
+        assert_eq!(hangs, 0);
+    }
 }
