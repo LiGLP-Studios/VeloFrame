@@ -25,7 +25,7 @@
 
 use crate::audio::FRAME_SAMPLES;
 use crate::clip::VideoCodec;
-use std::io::{self, Write};
+use std::io::{self, Seek, SeekFrom, Write};
 
 /// Zeiteinheit von Media Foundation: 100 ns.
 pub const TICKS_PER_SECOND: i64 = 10_000_000;
@@ -789,11 +789,12 @@ pub(crate) fn moov(video: &VideoTrack, audio: &[AudioTrack], timing: &Timing, la
 }
 
 /// Schreibt eine MP4-Datei mit einer Videospur und beliebig vielen AAC-Tonspuren. `packet` legt das
-/// angefragte Paket (Video als Annex-B) in den Puffer; es wird zweimal pro Paket aufgerufen (Größen,
-/// dann Daten). Die Spuren liegen in Blöcken von 0,5 s abwechselnd in der Datei, damit Browser
+/// angefragte Paket (Video als Annex-B) in den Puffer und wird einmal pro Paket aufgerufen: Die Größen
+/// stehen erst nach dem Umwandeln fest, deshalb wird der Kopf am Ende an seinen Platz geschrieben. Seine
+/// Länge hängt nur von der Zahl der Pakete ab. Die Spuren liegen in Blöcken von 0,5 s abwechselnd in der Datei, damit Browser
 /// schon während des Ladens abspielen können.
 pub fn write_mp4(
-    out: &mut impl Write,
+    out: &mut (impl Write + Seek),
     video: &VideoTrack,
     audio: &[AudioTrack],
     mut packet: impl FnMut(Packet, &mut Vec<u8>) -> io::Result<()>,
@@ -819,29 +820,14 @@ pub fn write_mp4(
         }
     };
 
-    // Durchgang 1: Größen und Zeiten.
-    let mut converted = Vec::new();
-    let mut video_sizes = Vec::with_capacity(infos.len());
-    let mut buf = Vec::new();
-    for i in 0..infos.len() {
-        buf.clear();
-        packet(Packet::Video(i), &mut buf)?;
-        converted.clear();
-        inline_sets(i, &mut converted);
-        video_sizes.push((converted.len() + convert_packet(codec, &buf, None)) as u32);
-    }
     let base = infos[0].dts;
     let timing = Timing::new(infos, video.skip);
 
-    let mut layouts = vec![TrackLayout { sizes: video_sizes, times: infos.iter().map(|i| i.dts).collect(), chunks: Vec::new() }];
+    let mut layouts = vec![TrackLayout { sizes: vec![0; infos.len()], times: infos.iter().map(|i| i.dts).collect(), chunks: Vec::new() }];
     let mut placed: Vec<(usize, AudioPlacement)> = Vec::new();
     for (t, track) in audio.iter().enumerate() {
-        let mut sizes = Vec::with_capacity(track.infos.len());
-        for index in 0..track.infos.len() {
-            buf.clear();
-            packet(Packet::Audio { track: t, index }, &mut buf)?;
-            sizes.push(buf.len() as u32);
-        }
+        // Ob und wo die Spur liegt, hängt nicht von den Größen ab. Die Bitraten kommen am Ende dazu.
+        let sizes = vec![0; track.infos.len()];
         if let Some(place) = place_audio(track, &sizes, timing.video_start, timing.video_length) {
             layouts.push(TrackLayout { sizes, times: track.infos.iter().map(|i| i.pts).collect(), chunks: Vec::new() });
             placed.push((t, place));
@@ -858,8 +844,7 @@ pub fn write_mp4(
         }
     }
     order.sort();
-    let mdat_payload: u64 = layouts.iter().flat_map(|l| l.sizes.iter()).map(|&s| s as u64).sum();
-    let chunk_offsets = |data_start: u64| -> Vec<Vec<u64>> {
+    let header = |layouts: &[TrackLayout], placed: &[(usize, AudioPlacement)], data_start: u64| -> Vec<u8> {
         let mut offsets: Vec<Vec<u64>> = layouts.iter().map(|l| vec![0; l.chunks.len()]).collect();
         let mut at = data_start;
         for &(_, track, c) in &order {
@@ -867,48 +852,56 @@ pub fn write_mp4(
             let (first, count) = layouts[track].chunks[c];
             at += layouts[track].sizes[first..first + count].iter().map(|&s| s as u64).sum::<u64>();
         }
-        offsets
-    };
-    // Kopf zweimal bauen: erst mit Platzhaltern, um seine Größe und damit die Datenposition zu kennen.
-    let header = |data_start: u64| -> Vec<u8> {
         let mut head = ftyp(codec);
-        head.extend(moov(video, audio, &timing, &layouts, &placed, &chunk_offsets(data_start)));
+        head.extend(moov(video, audio, &timing, layouts, placed, &offsets));
+        // Größe 1 + 64-Bit-Größe: auch Clips über 4 GB gehen.
+        head.extend_from_slice(&1u32.to_be_bytes());
+        head.extend_from_slice(b"mdat");
+        head.extend_from_slice(&(16 + at - data_start).to_be_bytes());
         head
     };
-    let probe = header(0);
-    let mdat_header = 16u64; // Größe 1 + 64-Bit-Größe: auch Clips über 4 GB gehen
-    let data_start = probe.len() as u64 + mdat_header;
-    let head = header(data_start);
-    debug_assert_eq!(head.len(), probe.len());
-    out.write_all(&head)?;
-    out.write_all(&1u32.to_be_bytes())?;
-    out.write_all(b"mdat")?;
-    out.write_all(&(mdat_header + mdat_payload).to_be_bytes())?;
+    // Platz für den Kopf, noch ohne Größen.
+    let file_start = out.stream_position()?;
+    let placeholder = header(&layouts, &placed, 0);
+    let data_start = placeholder.len() as u64;
+    out.write_all(&placeholder)?;
 
-    // Durchgang 2: Daten, Block für Block.
+    // Daten, Block für Block.
+    let mut buf = Vec::new();
+    let mut converted = Vec::new();
+    let mut mdat_payload = 0u64;
     for &(_, track, c) in &order {
         let (first, count) = layouts[track].chunks[c];
         for i in first..first + count {
             buf.clear();
-            let expected = layouts[track].sizes[i] as usize;
-            if track == 0 {
+            let data = if track == 0 {
                 packet(Packet::Video(i), &mut buf)?;
                 converted.clear();
                 inline_sets(i, &mut converted);
                 convert_packet(codec, &buf, Some(&mut converted));
-                if converted.len() != expected {
-                    return Err(io::Error::new(io::ErrorKind::InvalidData, "Paket hat sich beim Speichern verändert."));
-                }
-                out.write_all(&converted)?;
+                &converted
             } else {
                 packet(Packet::Audio { track: placed[track - 1].0, index: i }, &mut buf)?;
-                if buf.len() != expected {
-                    return Err(io::Error::new(io::ErrorKind::InvalidData, "Tonpaket hat sich beim Speichern verändert."));
-                }
-                out.write_all(&buf)?;
-            }
+                &buf
+            };
+            out.write_all(data)?;
+            layouts[track].sizes[i] = data.len() as u32;
+            mdat_payload += data.len() as u64;
         }
     }
+
+    for (layout, (t, place)) in layouts[1..].iter().zip(&mut placed) {
+        if let Some(known) = place_audio(&audio[*t], &layout.sizes, timing.video_start, timing.video_length) {
+            *place = known;
+        }
+    }
+    let head = header(&layouts, &placed, data_start);
+    if head.len() as u64 != data_start {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "Der Kopf der Datei hat seine Länge geändert."));
+    }
+    out.seek(SeekFrom::Start(file_start))?;
+    out.write_all(&head)?;
+    out.seek(SeekFrom::Start(file_start + data_start + mdat_payload))?;
     Ok(Mp4Info {
         bytes: data_start + mdat_payload,
         frames: infos.len() as u64,
@@ -921,6 +914,7 @@ pub fn write_mp4(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::Cursor;
 
     fn annexb(nals: &[&[u8]]) -> Vec<u8> {
         let mut out = Vec::new();
@@ -988,7 +982,7 @@ mod tests {
 
     fn write_video(file: &mut Vec<u8>, codec: VideoCodec, width: u32, height: u32, sets: &ParameterSets, infos: &[PacketInfo], packets: &[Vec<u8>]) -> Mp4Info {
         let video = VideoTrack { codec, width, height, sets, infos, lead: None, skip: 0 };
-        write_mp4(file, &video, &[], |p, buf| {
+        write_mp4(&mut Cursor::new(file), &video, &[], |p, buf| {
             let Packet::Video(i) = p else { panic!("kein Ton erwartet") };
             buf.extend_from_slice(&packets[i.min(packets.len() - 1)]);
             Ok(())
@@ -1157,7 +1151,7 @@ mod tests {
         let (lead_sets, sets) = (ParameterSets::from_packet(VideoCodec::H264, &packets[0]), ParameterSets::from_packet(VideoCodec::H264, &packets[3]));
         let video = VideoTrack { codec: VideoCodec::H264, width: 640, height: 360, sets: &sets, infos: &infos, lead: Some((&lead_sets, 3)), skip: 0 };
         let mut file = Vec::new();
-        write_mp4(&mut file, &video, &[], |p, buf| {
+        write_mp4(&mut Cursor::new(&mut file), &video, &[], |p, buf| {
             let Packet::Video(i) = p else { unreachable!() };
             buf.extend_from_slice(&packets[i]);
             Ok(())
@@ -1191,7 +1185,7 @@ mod tests {
         let sets = ParameterSets::from_packet(VideoCodec::H264, &packets[0]);
         let video = VideoTrack { codec: VideoCodec::H264, width: 640, height: 360, sets: &sets, infos: &infos, lead: None, skip: 4 * f };
         let mut file = Vec::new();
-        let info = write_mp4(&mut file, &video, &[], |p, buf| {
+        let info = write_mp4(&mut Cursor::new(&mut file), &video, &[], |p, buf| {
             let Packet::Video(i) = p else { unreachable!() };
             buf.extend_from_slice(&packets[i]);
             Ok(())
@@ -1225,7 +1219,7 @@ mod tests {
             AudioTrack { name: "VeloFrame Microphone", sample_rate: 48_000, channels: 2, bitrate: 128_000, config: &config, priming, infos: &b_infos },
         ];
         let mut file = Vec::new();
-        let info = write_mp4(&mut file, &VideoTrack { codec: VideoCodec::H264, width: 1280, height: 720, sets: &sets, infos: &infos, lead: None, skip: 0 }, &tracks, |p, buf| {
+        let info = write_mp4(&mut Cursor::new(&mut file), &VideoTrack { codec: VideoCodec::H264, width: 1280, height: 720, sets: &sets, infos: &infos, lead: None, skip: 0 }, &tracks, |p, buf| {
             match p {
                 Packet::Video(i) => buf.extend_from_slice(&video[i]),
                 Packet::Audio { track, index } => buf.extend_from_slice(&audio_packets[track][index]),
@@ -1317,7 +1311,7 @@ mod tests {
         let config = crate::audio::aac_lc_config(48_000, 2);
         let track = AudioTrack { name: "x", sample_rate: 48_000, channels: 2, bitrate: 128_000, config: &config, priming: 1024, infos: &late };
         let mut file = Vec::new();
-        let info = write_mp4(&mut file, &VideoTrack { codec: VideoCodec::H264, width: 64, height: 64, sets: &sets, infos: &infos, lead: None, skip: 0 }, &[track], |p, buf| {
+        let info = write_mp4(&mut Cursor::new(&mut file), &VideoTrack { codec: VideoCodec::H264, width: 64, height: 64, sets: &sets, infos: &infos, lead: None, skip: 0 }, &[track], |p, buf| {
             match p {
                 Packet::Video(_) => buf.extend_from_slice(&packet),
                 Packet::Audio { .. } => buf.extend_from_slice(&[1, 2, 3]),

@@ -1308,7 +1308,7 @@ fn mp4() -> Result<(), String> {
     let video = VideoTrack { codec: veloframe::VideoCodec::H264, width: 1920, height: 1080, sets: &sets, infos: &infos, lead: None, skip: 0 };
     let (best, middle, bytes) = measure(|| {
         let mut out = Vec::with_capacity(110 << 20);
-        write_mp4(&mut out, &video, &[], |p, buf| {
+        write_mp4(&mut std::io::Cursor::new(&mut out), &video, &[], |p, buf| {
             let Packet::Video(i) = p else { unreachable!() };
             buf.clear();
             buf.extend_from_slice(&packets[i]);
@@ -1318,7 +1318,7 @@ fn mp4() -> Result<(), String> {
         out
     });
     let mut out = Vec::new();
-    write_mp4(&mut out, &video, &[], |p, buf| {
+    write_mp4(&mut std::io::Cursor::new(&mut out), &video, &[], |p, buf| {
         let Packet::Video(i) = p else { unreachable!() };
         buf.clear();
         buf.extend_from_slice(&packets[i]);
