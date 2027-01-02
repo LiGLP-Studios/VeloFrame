@@ -426,6 +426,49 @@ impl SourceBuffer {
     }
 }
 
+/// Begrenzer einer Tonspur: Spiel und Mikrofon zusammen können lauter werden als erlaubt. Statt die
+/// Spitzen abzuschneiden (das kratzt), wird die Spur kurz leiser und kommt in etwa 200 ms zurück.
+/// Was nirgends zu laut ist, bleibt unverändert. Er verzögert den Ton nicht.
+pub struct Limiter {
+    gain: f32,
+}
+
+impl Default for Limiter {
+    fn default() -> Self {
+        Self { gain: 1.0 }
+    }
+}
+
+impl Limiter {
+    /// So viele Frames (1,3 ms) teilen sich einen Zielwert; dazwischen ändert sich die Lautstärke gleitend.
+    const STEP: usize = 64;
+    /// Anteil, um den die Lautstärke je Schritt zurückkommt (Zeitkonstante rund 70 ms).
+    const RELEASE: f32 = 0.019;
+
+    pub fn apply(&mut self, samples: &mut [f32]) {
+        let loud = |part: &[f32]| part.iter().fold(0.0f32, |m, x| m.max(x.abs()));
+        if self.gain == 1.0 && loud(samples) <= 1.0 {
+            return;
+        }
+        let needed: Vec<f32> = samples.chunks(Self::STEP * CHANNELS).map(|part| 1.0 / loud(part).max(1.0)).collect();
+        for (i, part) in samples.chunks_mut(Self::STEP * CHANNELS).enumerate() {
+            // Am Ende des Schritts schon leise genug für den nächsten sein.
+            let limit = needed[i].min(needed.get(i + 1).copied().unwrap_or(1.0));
+            let from = self.gain.min(needed[i]);
+            let mut to = (self.gain + (1.0 - self.gain) * Self::RELEASE).min(limit);
+            if to > 0.999 {
+                to = 1.0;
+            }
+            let frames = (part.len() / CHANNELS) as f32;
+            for (n, frame) in part.chunks_mut(CHANNELS).enumerate() {
+                let gain = from + (to - from) * (n + 1) as f32 / frames;
+                frame.iter_mut().for_each(|x| *x *= gain);
+            }
+            self.gain = to;
+        }
+    }
+}
+
 /// Rechnet gemischte Samples (−1 … 1) in 16 Bit um; was darüber hinausgeht, wird begrenzt.
 pub fn to_i16(input: &[f32], out: &mut [i16]) {
     for (o, &x) in out.iter_mut().zip(input) {
@@ -666,6 +709,42 @@ mod tests {
         let out = read(&b, 0, 1200);
         assert!(out[480..720].iter().all(|&x| x == 0.0));
         assert_eq!(out[720], 0.5);
+    }
+
+    #[test]
+    fn limiter_keeps_quiet_sound_and_turns_loud_sound_down_without_cutting() {
+        let tone = |level: f32, from: usize, frames: usize| -> Vec<f32> {
+            (from..from + frames).flat_map(|i| [(i as f32 * 440.0 * std::f32::consts::TAU / 48_000.0).sin() * level; 2]).collect()
+        };
+        let mut limiter = Limiter::default();
+        let mut quiet = tone(1.0, 0, 1024);
+        limiter.apply(&mut quiet);
+        assert_eq!(quiet, tone(1.0, 0, 1024), "nichts zu laut: unverändert");
+
+        // Doppelt so laut wie erlaubt: nie über 1, und die Kurve bleibt ein Sinus statt eines Rechtecks.
+        let mut loud = Vec::new();
+        for block in 0..20 {
+            let mut part = tone(2.0, block * 1024, 1024);
+            limiter.apply(&mut part);
+            loud.extend(part);
+        }
+        assert!(loud.iter().all(|x| x.abs() <= 1.0001));
+        let settled = &loud[8 * 2048..];
+        let (expected, mut error, mut power) = (tone(1.0, 8 * 1024, 12 * 1024), 0.0f64, 0.0f64);
+        for (x, e) in settled.iter().zip(&expected) {
+            error += ((x - e) as f64).powi(2);
+            power += (*e as f64).powi(2);
+        }
+        let cut: f64 = expected.iter().map(|e| (((2.0 * e).clamp(-1.0, 1.0) - e) as f64).powi(2)).sum();
+        assert!(error / power < 0.01 && error < cut / 10.0, "Abweichung {:.4}, abgeschnitten wären es {:.4}", error / power, cut / power);
+
+        // Danach kommt die Lautstärke zurück, und leiser Ton ist wieder unverändert.
+        for block in 0..30 {
+            limiter.apply(&mut tone(0.5, block * 1024, 1024));
+        }
+        let mut after = tone(0.5, 0, 1024);
+        limiter.apply(&mut after);
+        assert_eq!(after, tone(0.5, 0, 1024));
     }
 
     #[test]

@@ -30,7 +30,7 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 use veloframe_core::audio::{
     AudioPlan, AudioSetRequest, AudioStatus, AudioWarning, CHANNELS, FRAME_SAMPLES, Microphone, SAMPLE_RATE, SourceBuffer, SourceKind,
-    SourceStatus, SystemAudio, TrackKind, position_of, ticks_of, to_i16,
+    Limiter, SourceStatus, SystemAudio, TrackKind, position_of, ticks_of, to_i16,
 };
 use veloframe_core::mp4::PacketInfo;
 use veloframe_core::replay::{AudioBuffer, Packets, Since};
@@ -236,6 +236,7 @@ struct Shared {
 struct Track {
     kind: TrackKind,
     encoder: AacEncoder,
+    limiter: Limiter,
     /// Positionen der Blöcke, die im Encoder stecken (er gibt sie in derselben Reihenfolge aus).
     blocks: VecDeque<i64>,
     pending: Vec<(Vec<u8>, PacketInfo)>,
@@ -357,7 +358,7 @@ fn run(plan: &AudioPlan, clock: &Clock, stop: &AtomicBool, wake: &Arc<Event>, sh
         let mut tracks = Vec::new();
         for &kind in &plan.tracks {
             let encoder = AacEncoder::new(plan.sample_rate, plan.channels, plan.bitrate)?;
-            tracks.push(Track { kind, encoder, blocks: VecDeque::new(), pending: Vec::new() });
+            tracks.push(Track { kind, encoder, limiter: Limiter::default(), blocks: VecDeque::new(), pending: Vec::new() });
         }
         Ok((enumerator, tracks))
     })();
@@ -477,6 +478,7 @@ fn run(plan: &AudioPlan, clock: &Clock, stop: &AtomicBool, wake: &Arc<Event>, sh
                         source.buffer.mix_into(mixed_to, &mut mix, controls.gain(source.kind));
                     }
                 }
+                track.limiter.apply(&mut mix);
                 track.blocks.push_back(mixed_to);
                 let (blocks, pending) = (&mut track.blocks, &mut track.pending);
                 let encoded = track.encoder.encode(FRAME_SAMPLES as usize, |pcm| to_i16(&mix, pcm), |data| {
