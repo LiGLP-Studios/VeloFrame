@@ -3,7 +3,7 @@ resolver = "3"
 members = ["core", "engine", "Win", "Mac", "Linux", "bench"]
 
 [workspace.package]
-version = "1.2.0"
+version = "1.2.1"
 edition = "2024"
 
 [workspace.dependencies]
