@@ -7,14 +7,28 @@ use veloframe_core::{BufferRequest, BufferStatus, ClipResult, Result, SaveClipRe
 #[cfg(windows)]
 mod imp {
     use super::*;
+    use std::sync::Arc;
+    use std::time::Duration;
     use veloframe_core::{Error, ScreenshotPipeline};
     use veloframe_win::{DesktopDuplication, Recorder, WinDesktop};
 
     pub struct Platform {
         screenshots: ScreenshotPipeline<DesktopDuplication, WinDesktop>,
-        recorder: Option<Recorder>,
+        /// Geteilt mit Clips, die gerade auf einem anderen Thread geschrieben werden (`clip_job`).
+        recorder: Option<Arc<Recorder>>,
         /// Prozess, dessen Ton bei `all-except-host` fehlt (ohne Angabe: dieser Prozess).
         host_process: Option<u32>,
+    }
+
+    /// Beendet den Puffer. Wird gerade noch ein Clip daraus geschrieben, darf er fertig werden.
+    fn stop(mut recorder: Arc<Recorder>) {
+        loop {
+            match Arc::try_unwrap(recorder) {
+                Ok(recorder) => return recorder.stop(),
+                Err(shared) => recorder = shared,
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
     }
 
     impl Platform {
@@ -47,7 +61,7 @@ mod imp {
             let request = &request;
             // Ein laufender Puffer wird erst beendet: immer nur eine Aufnahme gleichzeitig.
             if let Some(old) = self.recorder.take() {
-                old.stop();
+                stop(old);
             }
             // Windows erlaubt pro Bildschirm nur eine Desktop-Duplication-Sitzung je Programm: Die
             // Screenshot-Seite gibt ihre ab und holt sich Bilder dieses Bildschirms aus dem Clip-Puffer.
@@ -65,12 +79,12 @@ mod imp {
             }
             let recorder = started?;
             let status = recorder.status();
-            self.recorder = Some(recorder);
+            self.recorder = Some(Arc::new(recorder));
             Ok(status)
         }
 
         pub fn buffer_status(&self) -> BufferStatus {
-            self.recorder.as_ref().map(Recorder::status).unwrap_or_default()
+            self.recorder.as_ref().map(|r| r.status()).unwrap_or_default()
         }
 
         pub fn save_clip(&self, request: &SaveClipRequest) -> Result<ClipResult> {
@@ -78,6 +92,15 @@ mod imp {
                 .as_ref()
                 .ok_or_else(|| Error::InvalidRequest("Der Clip-Puffer läuft nicht.".into()))?
                 .save(request, &WinDesktop)
+        }
+
+        pub fn clip_job(&self, request: &SaveClipRequest) -> Result<impl FnOnce() -> Result<ClipResult> + Send + 'static + use<>> {
+            let not_running = || Error::InvalidRequest("Der Clip-Puffer läuft nicht.".into());
+            let recorder = self.recorder.as_ref().ok_or_else(not_running)?;
+            let shot = recorder.snapshot(request)?;
+            // Schwach: Ein Auftrag, den niemand ausführt, hält den Puffer nicht am Leben.
+            let recorder = Arc::downgrade(recorder);
+            Ok(move || recorder.upgrade().ok_or_else(not_running)?.write(shot, &WinDesktop))
         }
 
         pub fn start_recording(&self, request: &RecordRequest) -> Result<RecordingStatus> {
@@ -97,7 +120,7 @@ mod imp {
 
         pub fn stop_buffer(&mut self) {
             if let Some(recorder) = self.recorder.take() {
-                recorder.stop();
+                stop(recorder);
             }
             self.screenshots.source_mut().set_tap(None);
         }
@@ -175,6 +198,12 @@ mod imp {
         }
         pub fn save_clip(&self, _: &SaveClipRequest) -> Result<ClipResult> {
             match *self {}
+        }
+        pub fn clip_job(&self, _: &SaveClipRequest) -> Result<impl FnOnce() -> Result<ClipResult> + Send + 'static + use<>> {
+            if true {
+                match *self {}
+            }
+            Ok(|| Err(unsupported()))
         }
         pub fn start_recording(&self, _: &RecordRequest) -> Result<RecordingStatus> {
             match *self {}

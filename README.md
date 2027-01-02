@@ -45,6 +45,8 @@ println!("{} in {:.1} ms", shot.path, shot.total_ms);
 
 Start `veloframe.exe` and send one JSON message per line on stdin; answers arrive line by line on stdout. If the engine crashes, the host application keeps running.
 
+Match answers by their `id`, not by their order: clips are written on their own thread, so the answer to `save-clip` can arrive after the answers to later requests (a screenshot, for example). Clips are saved one after the other, and each ends at the moment it was requested. `buffer-start`, `buffer-stop` and closing stdin wait for requested clips.
+
 ```
 → {"id":1,"cmd":"screenshot","args":{"format":"png","area":"screen","screen":{"x":0,"y":0,"width":1920,"height":1080},"folder":"C:\\Pictures"}}
 ← {"id":1,"ok":true,"result":{"path":"C:\\Pictures\\Screenshot 2026-11-05 163141.png","width":1920,"height":1080,"captureMs":4.0,"encodeMs":25.0,"totalMs":29.0,"warm":true,...}}
@@ -147,6 +149,7 @@ Release build, Intel Core i5-6400 (4 cores), RTX 3050, Windows 10, two monitors 
 | GPU 3D engine | 2–4 % | |
 | Dropped frames under load | 0.4–1.6 % | 2.4 % |
 | Saving | 75–138 ms (31 s clip) | 465 ms (60 s, 65 MB) |
+| Screenshot requested together with a 10 s clip (JPEG, median / max of 8) | | 63 / 71 ms (1.2.0: 556 / 714 ms; without a clip 45 / 55 ms) |
 
 ### Audio in the clip buffer
 

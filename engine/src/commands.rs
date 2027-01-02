@@ -21,6 +21,17 @@ fn args<T: DeserializeOwned>(request: &Request, command: &str) -> Result<T> {
         .map_err(|error| Error::InvalidRequest(format!("Ungültige Werte für {command}: {error}")))
 }
 
+/// `save-clip`, aufgeteilt: Was in den Clip kommt, steht sofort fest; geschrieben wird er, wenn das
+/// Ergebnis aufgerufen wird (auch auf einem anderen Thread). Das gibt dann die Antwort.
+pub fn save_clip_later(engine: &Engine, request: &Request) -> std::result::Result<impl FnOnce() -> Value + Send + 'static + use<>, Value> {
+    let id = request.id;
+    let job = args(request, "save-clip").and_then(|a| engine.clip_job(&a)).map_err(|error| ipc::err(id, &error))?;
+    Ok(move || match job() {
+        Ok(clip) => ipc::ok(id, to_json(clip)),
+        Err(error) => ipc::err(id, &error),
+    })
+}
+
 fn to_json(value: impl serde::Serialize) -> Value {
     serde_json::to_value(value).expect("Ergebnisse sind immer als JSON darstellbar")
 }

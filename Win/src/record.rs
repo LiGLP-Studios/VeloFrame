@@ -121,6 +121,14 @@ impl Shared {
     }
 }
 
+/// Was ein Clip enthält, festgehalten in dem Moment, in dem er verlangt wurde (`Recorder::snapshot`).
+pub struct ClipSnapshot {
+    request: SaveClipRequest,
+    seconds: u32,
+    packets: veloframe_core::replay::Snapshot,
+    requested_at: Instant,
+}
+
 pub struct Recorder {
     stop: Arc<AtomicBool>,
     shared: Arc<Mutex<Shared>>,
@@ -634,7 +642,8 @@ impl Recorder {
         let (audio, audio_error) = match &plan.audio {
             Some(audio_plan) => {
                 // So weit zurück wie das Video: Fenster + ein GOP (Clips beginnen am Keyframe davor).
-                let seconds = plan.seconds + plan.gop_frames.div_ceil(plan.fps) + 2;
+                // Dazu Reserve, falls ein Clip kurz auf den vorigen warten muss (128 kbit/s: 16 KB je Sekunde).
+                let seconds = plan.seconds + plan.gop_frames.div_ceil(plan.fps) + 6;
                 match AudioRecorder::start(audio_plan, Clock { origin, lag }, seconds) {
                     Ok(audio) => (Some(audio), None),
                     Err(e) => (None, Some(e.to_string())),
@@ -753,18 +762,42 @@ impl Recorder {
     /// Codec, setzt stattdessen die Bearbeitungsliste den Anfang (kein Player mit Media Foundation
     /// kann den Clip dann abspielen, alle anderen wenden sie richtig an).
     pub fn save(&self, request: &SaveClipRequest, desktop: &impl Desktop) -> Result<ClipResult> {
-        let start = Instant::now();
-        let _raised = crate::threads::Raised::current();
+        self.write(self.snapshot(request)?, desktop)
+    }
+
+    /// Erster Teil von `save`: hält fest, was in den Clip kommt (wenige ms). Der Clip endet jetzt, auch
+    /// wenn `write` erst später an die Reihe kommt.
+    pub fn snapshot(&self, request: &SaveClipRequest) -> Result<ClipSnapshot> {
+        let requested_at = Instant::now();
         if !request.folder.is_absolute() {
             return Err(Error::InvalidRequest("Der Speicherort muss ein vollständiger Pfad sein.".into()));
         }
         // Ohne Angabe: so lang wie der Puffer eingestellt ist (er hält bis zu einen GOP mehr).
         let seconds = request.seconds.unwrap_or(self.plan.seconds);
-        let snapshot = {
-            let guard = self.shared.lock().unwrap();
-            let buffer = guard.buffer.as_ref().ok_or_else(|| Error::InvalidRequest("Der Clip-Puffer läuft nicht.".into()))?;
-            buffer.snapshot(Some(seconds)).map_err(|e| Error::Save(e.to_string()))?
-        };
+        let packets = self.packets(seconds)?;
+        Ok(ClipSnapshot { request: request.clone(), seconds, packets, requested_at })
+    }
+
+    fn packets(&self, seconds: u32) -> Result<veloframe_core::replay::Snapshot> {
+        let guard = self.shared.lock().unwrap();
+        let buffer = guard.buffer.as_ref().ok_or_else(|| Error::InvalidRequest("Der Clip-Puffer läuft nicht.".into()))?;
+        buffer.snapshot(Some(seconds)).map_err(|e| Error::Save(e.to_string()))
+    }
+
+    /// Ob der Ring den Schnappschuss noch nicht überschrieben hat.
+    fn still_valid(&self, packets: &veloframe_core::replay::Packets) -> bool {
+        packets.still_valid(self.shared.lock().unwrap().buffer.as_ref().map_or(0, |b| b.written()))
+    }
+
+    /// Zweiter Teil von `save`: schreibt den Clip. Darf auf einem anderen Thread laufen, während
+    /// Screenshots und Aufnahme weitergehen.
+    pub fn write(&self, shot: ClipSnapshot, desktop: &impl Desktop) -> Result<ClipResult> {
+        let _raised = crate::threads::Raised::current();
+        let ClipSnapshot { request, seconds, packets: mut snapshot, requested_at } = shot;
+        // So lange angestanden, dass der Ring schon weiter ist: lieber ein etwas späterer Clip als keiner.
+        if !self.still_valid(&snapshot.packets) {
+            snapshot = self.packets(seconds)?;
+        }
         let all = &snapshot.packets.infos;
         let video_end = all.iter().map(|i| i.pts + i.duration).max().unwrap_or(0);
         let keyframe_start = all.iter().map(|i| i.pts).min().unwrap_or(0);
@@ -870,7 +903,7 @@ impl Recorder {
             out.flush()?;
             Ok(info)
         })();
-        let still_valid = snapshot.packets.still_valid(self.shared.lock().unwrap().buffer.as_ref().map_or(0, |b| b.written()));
+        let still_valid = self.still_valid(&snapshot.packets);
         let info = match (written, still_valid) {
             (Ok(info), true) => info,
             (Ok(_), false) => {
@@ -891,7 +924,7 @@ impl Recorder {
             codec: snapshot.codec,
             width: self.plan.width,
             height: self.plan.height,
-            save_ms: start.elapsed().as_secs_f64() * 1000.0,
+            save_ms: requested_at.elapsed().as_secs_f64() * 1000.0,
             audio_tracks: self.audio.as_ref().map(|a| a.plan.tracks[..info.audio_tracks].to_vec()).unwrap_or_default(),
             audio_seconds: info.audio_seconds,
             start_offset_ms: (video_start - requested) as f64 / 1e4,
@@ -952,6 +985,15 @@ impl Drop for Recorder {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Clips werden auf einem eigenen Thread geschrieben, während der Haupt-Thread weiterarbeitet.
+    #[test]
+    fn a_recorder_can_be_shared_between_threads() {
+        fn shared<T: Send + Sync>() {}
+        fn sent<T: Send>() {}
+        shared::<Recorder>();
+        sent::<ClipSnapshot>();
+    }
 
     #[test]
     fn errors_disappear_some_seconds_after_the_last_one() {

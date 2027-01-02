@@ -102,6 +102,16 @@ impl Engine {
         self.platform.save_clip(request)
     }
 
+    /// Wie [`Engine::save_clip`], aber geschrieben wird erst, wenn das Ergebnis aufgerufen wird, auch
+    /// auf einem anderen Thread: Screenshots und alles andere gehen währenddessen weiter. Der Inhalt des
+    /// Clips steht schon jetzt fest.
+    ///
+    /// `start_buffer` und `stop_buffer` warten auf einen Clip, der gerade geschrieben wird. Einer, der
+    /// dann noch nicht begonnen hat, scheitert: vorher aufrufen.
+    pub fn clip_job(&self, request: &SaveClipRequest) -> Result<impl FnOnce() -> Result<ClipResult> + Send + 'static + use<>> {
+        self.platform.clip_job(request)
+    }
+
     /// Nimmt ab jetzt in eine Datei auf, bis [`Engine::stop_recording`]. Der Clip-Puffer muss laufen und
     /// läuft weiter: Clips und Screenshots gehen währenddessen. Endet der Puffer (oder wird er neu
     /// gestartet), wird die Aufnahme vorher abgeschlossen.
